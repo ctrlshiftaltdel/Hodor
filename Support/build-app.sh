@@ -12,10 +12,15 @@ ARCH="${ARCH:-arm64}"
 HODOR_SIGN_IDENTITY="${HODOR_SIGN_IDENTITY:--}"
 
 PLIST_PATH="Support/Info.plist"
+ICON_PATH="Support/AppIcon.icns"
 VERSION_SWIFT="Sources/HodorCore/Version.swift"
 
 if [[ ! -f "$PLIST_PATH" ]]; then
   echo "Error: missing $PLIST_PATH" >&2
+  exit 1
+fi
+if [[ ! -f "$ICON_PATH" ]]; then
+  echo "Error: missing $ICON_PATH" >&2
   exit 1
 fi
 if [[ ! -f "$VERSION_SWIFT" ]]; then
@@ -88,14 +93,17 @@ HELPER_SHA256="$(shasum -a 256 "$DAEMON_BIN" | awk '{print $1}')"
 rm -rf "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS"
 mkdir -p "$APP_BUNDLE/Contents/Helpers"
+mkdir -p "$APP_BUNDLE/Contents/Resources"
 
 cp "$APP_BIN" "$APP_BUNDLE/Contents/MacOS/Hodor"
 cp "$DAEMON_BIN" "$APP_BUNDLE/Contents/Helpers/com.hodor.daemon"
 cp "$PLIST_PATH" "$APP_BUNDLE/Contents/Info.plist"
+cp "$ICON_PATH" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
 chmod 755 "$APP_BUNDLE/Contents/MacOS/Hodor"
 chmod 755 "$APP_BUNDLE/Contents/Helpers/com.hodor.daemon"
 chmod 644 "$APP_BUNDLE/Contents/Info.plist"
+chmod 644 "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
 # Seal the exact helper SHA-256 into Info.plist BEFORE signing Hodor.app (P0-01).
 /usr/libexec/PlistBuddy -c "Delete :HodorBundledHelperSHA256" "$APP_BUNDLE/Contents/Info.plist" >/dev/null 2>&1 || true

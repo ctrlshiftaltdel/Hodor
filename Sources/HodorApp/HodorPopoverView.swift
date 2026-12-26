@@ -127,6 +127,18 @@ public struct HodorPopoverView: View {
         } message: {
             Text("The installed daemon (v\(vm.downgradeDialogInstalledVersion)) is newer than this app (v\(HodorVersion.marketingVersion)). Continue only if you intentionally want to replace it with the older version.")
         }
+        .confirmationDialog(
+            "Uninstall Hodor Daemon?",
+            isPresented: $vm.showUninstallAlert,
+            titleVisibility: .visible
+        ) {
+            Button("Uninstall Daemon…", role: .destructive) {
+                vm.uninstallDaemonPrivileged()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Administrator authorization will be requested. Hodor will safely restore macOS sleep, unload the LaunchDaemon, remove installed files, and disable Launch at Login.")
+        }
     }
 
     private var headerSection: some View {
@@ -314,12 +326,10 @@ public struct HodorPopoverView: View {
     }
 
     private func telemetrySection(snap: HodorStatusSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+            GridRow {
                 telemetryItem(label: "Lid", value: snap.lid.rawValue.capitalized)
-                Spacer()
                 telemetryItem(label: "Display", value: displayLabel(snap.display))
-                Spacer()
                 telemetryItem(
                     label: "Power",
                     value: snap.power.isValid
@@ -327,18 +337,17 @@ public struct HodorPopoverView: View {
                         : "Unknown"
                 )
             }
-            HStack {
+            GridRow {
                 telemetryItem(label: "Thermal", value: snap.thermal.rawValue.capitalized)
-                Spacer()
                 telemetryItem(
                     label: "SleepDisabled",
                     value: snap.sleepDisabledActual.map { $0 ? "1 (Held)" : "0 (Normal)" } ?? "Unverified"
                 )
-                Spacer()
                 telemetryItem(label: "PID", value: "\(snap.daemonPID)")
             }
         }
-        .padding(8)
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
     }
 
@@ -351,116 +360,126 @@ public struct HodorPopoverView: View {
     }
 
     private func telemetryItem(label: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 1) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(label)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
             Text(value)
                 .font(.caption.monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func settingsDisclosure(snap: HodorStatusSnapshot) -> some View {
-        DisclosureGroup("Settings & Protection", isExpanded: $vm.showSettings) {
-            VStack(alignment: .leading, spacing: 8) {
-                Stepper(
-                    "Low Battery Cut-off: \(vm.lowBatteryDraft)%",
-                    value: Binding(
-                        get: { vm.lowBatteryDraft },
-                        set: { vm.updateLowBatteryDraft($0) }
-                    ),
-                    in: 5...50,
-                    step: 1
-                )
-                .font(.caption)
-                .disabled(vm.isAnyOperationBusy || snap.maintenanceMode)
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                vm.showSettings.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: vm.showSettings ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 10, alignment: .center)
+                    Text("Settings & Protection")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
 
-                Stepper(
-                    "Recovery Threshold: \(vm.recoveryBatteryDraft)%",
-                    value: Binding(
-                        get: { vm.recoveryBatteryDraft },
-                        set: { vm.updateRecoveryBatteryDraft($0) }
-                    ),
-                    in: max(8, vm.lowBatteryDraft + 3)...80,
-                    step: 1
-                )
-                .font(.caption)
-                .disabled(vm.isAnyOperationBusy || snap.maintenanceMode)
-
-                HStack {
-                    Button("Apply Thresholds") {
-                        vm.applyBatteryThresholds()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+            if vm.showSettings {
+                VStack(alignment: .leading, spacing: 8) {
+                    Stepper(
+                        "Low Battery Cut-off: \(vm.lowBatteryDraft)%",
+                        value: Binding(
+                            get: { vm.lowBatteryDraft },
+                            set: { vm.updateLowBatteryDraft($0) }
+                        ),
+                        in: 5...50,
+                        step: 1
+                    )
+                    .font(.caption)
                     .disabled(vm.isAnyOperationBusy || snap.maintenanceMode)
 
-                    Spacer()
-                }
-
-                Divider()
-
-                Toggle(
-                    "Launch Menu Bar App at Login",
-                    isOn: Binding(
-                        get: { vm.launchAtLoginEnabled },
-                        set: { vm.setLaunchAtLogin($0) }
+                    Stepper(
+                        "Recovery Threshold: \(vm.recoveryBatteryDraft)%",
+                        value: Binding(
+                            get: { vm.recoveryBatteryDraft },
+                            set: { vm.updateRecoveryBatteryDraft($0) }
+                        ),
+                        in: max(8, vm.lowBatteryDraft + 3)...80,
+                        step: 1
                     )
-                )
-                .font(.caption)
-                .disabled(vm.isPrivilegedOperationRunning)
+                    .font(.caption)
+                    .disabled(vm.isAnyOperationBusy || snap.maintenanceMode)
 
-                if let note = vm.launchAtLoginNote {
-                    Text(note)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-
-                Divider()
-
-                HStack(spacing: 12) {
-                    Button {
-                        vm.repairDaemon()
-                    } label: {
-                        Label("Repair Daemon…", systemImage: "wrench.and.screwdriver")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(
-                        vm.isAnyOperationBusy
-                            || vm.installationState == .appTranslocated
-                            || vm.installationState == .helperMissingInBundle
-                            || isIdentityUnverifiable
-                            || isDowngradeAvailable
-                    )
-
-                    Spacer()
-
-                    Button(role: .destructive) {
-                        vm.showUninstallAlert = true
-                    } label: {
-                        Label("Uninstall Daemon…", systemImage: "trash")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(vm.isAnyOperationBusy || snap.recoveryRequired)
-                    .confirmationDialog(
-                        "Uninstall Hodor Daemon?",
-                        isPresented: $vm.showUninstallAlert,
-                        titleVisibility: .visible
-                    ) {
-                        Button("Uninstall Daemon…", role: .destructive) {
-                            vm.uninstallDaemonPrivileged()
+                    HStack {
+                        Button("Apply Thresholds") {
+                            vm.applyBatteryThresholds()
                         }
-                        Button("Cancel", role: .cancel) {}
-                    } message: {
-                        Text("Administrator authorization will be requested. Hodor will safely restore macOS sleep, unload the LaunchDaemon, remove installed files, and disable Launch at Login.")
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(vm.isAnyOperationBusy || snap.maintenanceMode)
+
+                        Spacer()
+                    }
+
+                    Divider()
+
+                    Toggle(
+                        "Launch Menu Bar App at Login",
+                        isOn: Binding(
+                            get: { vm.launchAtLoginEnabled },
+                            set: { vm.setLaunchAtLogin($0) }
+                        )
+                    )
+                    .font(.caption)
+                    .disabled(vm.isPrivilegedOperationRunning)
+
+                    if let note = vm.launchAtLoginNote {
+                        Text(note)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Divider()
+
+                    HStack(spacing: 12) {
+                        Button {
+                            vm.repairDaemon()
+                        } label: {
+                            Label("Repair Daemon…", systemImage: "wrench.and.screwdriver")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(
+                            vm.isAnyOperationBusy
+                                || vm.installationState == .appTranslocated
+                                || vm.installationState == .helperMissingInBundle
+                                || isIdentityUnverifiable
+                                || isDowngradeAvailable
+                        )
+
+                        Spacer()
+
+                        Button(role: .destructive) {
+                            vm.showUninstallAlert = true
+                        } label: {
+                            Label("Uninstall Daemon…", systemImage: "trash")
+                                .font(.caption)
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(vm.isAnyOperationBusy || snap.recoveryRequired)
                     }
                 }
+                .padding(.top, 6)
             }
-            .padding(.top, 6)
         }
-        .font(.caption.weight(.medium))
     }
 
     private var isIdentityUnverifiable: Bool {

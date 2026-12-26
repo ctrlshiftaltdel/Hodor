@@ -1,5 +1,7 @@
 # Hodor
 
+English | [简体中文](README.zh-CN.md)
+
 > **"Hold the door"** — A lightweight, zero-polling, fail-safe lid-closed sleep manager for Apple Silicon macOS.
 
 Hodor lets your MacBook stay awake when the lid is closed — even without an external display — while enforcing strict transactional safety guarantees so your machine is never left silently stuck with `SleepDisabled=1` after a crash, reboot, low battery, or thermal event.
@@ -7,15 +9,15 @@ Hodor lets your MacBook stay awake when the lid is closed — even without an ex
 ## Features
 
 - **Zero-polling, event-driven LaunchDaemon**: Runs natively on `CFRunLoop` + IOKit (`IOPMrootDomain` clamshell notifications, `IORegisterForSystemPower`, `IOPSNotificationCreateRunLoopSource`, `ProcessInfo.thermalState`) with near-zero idle CPU usage.
-- **Transactional "persist before mutate" safety**: Before modifying system-wide `pmset -a disablesleep`, Hodor atomically writes and `fsync`s a recovery record (including the original `SleepDisabled` value and current `kern.bootsessionuuid`) with backup recovery.
+- **Transactional "persist before mutate" safety**: Before modifying system-wide `pmset -a disablesleep`, Hodor atomically writes and `fsync`s a recovery record (including the original `SleepDisabled` value and current `kern.bootsessionuuid`) with backup recovery (`state.json.bak`).
 - **Reboot auto-reset**: On startup, Hodor compares `kern.bootsessionuuid` against the recorded session. If the Mac rebooted, it automatically restores the original `SleepDisabled` value and resets config to `off` so a laptop never wakes up stuck in a bag.
 - **Low-battery & thermal safety net**:
   - Automatically releases the hold and puts a lid-closed Mac to sleep when battery drops to `≤ 15%` (configurable, with hysteresis recovery at `≥ 20%` or AC reconnect).
   - Automatically releases the hold when macOS reports `.serious` or `.critical` thermal pressure (recovers at `.nominal`).
 - **External display awareness**: Only invokes `pmset displaysleepnow` on lid close when confirmed there is no external display attached; stays hands-off when an external display is connected or topology is unknown.
 - **Timed & auto-off modes**: Supports `--for 30m|1h|2h` (wall-clock deadlines with clock-change and wake re-reconciliation) and `--until-unplug`.
-- **Native SwiftUI menu bar app (`Hodor.app`) + sudo-free CLI**: Communicates with the privileged LaunchDaemon over bidirectional XPC (`com.hodor.daemon.xpc`) with real-time status push, in-app daemon install/upgrade/repair/uninstall, and admin-group authorization.
-- **Fail-closed safe uninstall**: Enters maintenance mode, restores and verifies `SleepDisabled` against the original setting, acquires the exclusive daemon lock, unloads the LaunchDaemon, and removes installed files only after verification succeeds.
+- **Native SwiftUI menu bar app (`Hodor.app`) + sudo-free CLI**: Communicates with the privileged LaunchDaemon over bidirectional XPC (`com.hodor.daemon.xpc`) with real-time status push, aligned telemetry grid, full-row settings disclosure, in-app daemon install/upgrade/repair/uninstall, and admin-group authorization.
+- **Fail-closed safe uninstall**: Single-transaction privileged uninstall that restores and verifies `SleepDisabled` against the original setting, acquires the exclusive daemon lock, unloads the LaunchDaemon, and removes installed files only after verification succeeds (cancelling the password prompt makes zero changes).
 
 ## Requirements
 
@@ -25,7 +27,7 @@ Hodor lets your MacBook stay awake when the lid is closed — even without an ex
 
 ## Quick Install (Release ZIP)
 
-1. Download `Hodor-1.0.2-arm64.zip` from Releases and unzip it — the archive contains only `Hodor.app`.
+1. Download `Hodor-1.0.2-arm64.zip` from [Releases](https://github.com/ctrlshiftaltdel/Hodor/releases) and unzip it — the archive contains only `Hodor.app`.
 2. Move `Hodor.app` into `/Applications/` (required so macOS App Translocation does not sandbox the app in a temporary folder).
 3. **First launch (Gatekeeper for ad-hoc signed builds)**:
    - **Option A — Graphical (macOS 14 Sonoma)**: Right-click `/Applications/Hodor.app` → **Open** → click **Open** in the dialog.
@@ -40,7 +42,7 @@ Hodor lets your MacBook stay awake when the lid is closed — even without an ex
 ### In-App Daemon Management
 
 - **Install**: Click **Install Daemon…** from the popover when no daemon is installed.
-- **Upgrade**: When `Hodor.app` bundles a newer version or different daemon binary hash than the running daemon, an **Upgrade Daemon…** banner appears at the top of the popover.
+- **Upgrade**: Replace `/Applications/Hodor.app` with a newer release and open it — an **Upgrade Daemon…** banner appears automatically at the top of the popover for one-click in-place upgrade.
 - **Repair**: If the daemon is stopped or partially installed, click **Repair & Start Daemon…** (or **Settings & Protection → Repair Daemon…**).
 - **Safe Uninstall**: Open **Settings & Protection → Uninstall Daemon…**. Hodor requests a single administrator authorization; cancelling the password prompt makes zero changes. On confirmation, the helper restores and verifies `SleepDisabled`, unloads and removes the LaunchDaemon and support files, and unregisters Launch at Login.
 
@@ -58,6 +60,8 @@ Hodor/
 │  ├─ HodorCoreTests/  # Pure reconciliation, snapshot compatibility & installation state tests
 │  └─ HodorSystemTests/# System adapter, lock, storage, BinaryIdentity & privileged runner tests
 ├─ Support/
+│  ├─ AppIcon.icns     # Multi-resolution macOS app icon (16×16 to 512×512@2x)
+│  ├─ Info.plist       # App bundle metadata
 │  ├─ build-app.sh     # Release build, version check & ad-hoc signing for CLI/daemon + Hodor.app
 │  └─ release.sh       # Pure Release ZIP packager with dual-engine verification gate
 └─ docs/
@@ -107,10 +111,10 @@ sudo hodor uninstall                             # Verify SleepDisabled, unload 
 
 ### Logs
 
-Hodor logs via unified Apple `OSLog` (`subsystem == "com.hodor.daemon"`):
+Hodor writes logs exclusively via Apple Unified Logging (`OSLog`, `subsystem == "com.hodor.daemon"`) with no plain-text log files on disk; macOS `logd` automatically rotates and cleans up entries:
 
 ```bash
-log show --predicate 'subsystem == "com.hodor.daemon"' --last 15m
+log show --predicate 'subsystem == "com.hodor.daemon"' --last 15m --style compact
 ```
 
 ## License

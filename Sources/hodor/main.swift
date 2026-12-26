@@ -127,7 +127,12 @@ struct HodorCLI {
 
     private static func printStatus() {
         if let snap = try? XPCClient().getStatus() {
-            print("Daemon:             running (pid \(snap.daemonPID), XPC connected)")
+            let versionPart: String = {
+                guard let ver = snap.daemonVersion else { return "" }
+                let build = snap.daemonBuild.map { " (\($0))" } ?? ""
+                return ", v\(ver)\(build)"
+            }()
+            print("Daemon:             running (pid \(snap.daemonPID)\(versionPart), XPC connected)")
             print("Desired Enabled:    \(snap.desiredEnabled ? "on" : "off")")
             print("Owned By Hodor:     \(snap.ownedByHodor ? "yes" : "no")")
             print("SleepDisabled:      \(snap.sleepDisabledActual.map { $0 ? "1 (disabled)" : "0 (normal)" } ?? "unknown")")
@@ -284,97 +289,98 @@ struct HodorCLI {
         requireRoot(for: "hodor restore")
         let store = StateStore()
 
-        // Hold exclusive daemon.lock for the ENTIRE offline restore (P1-09);
-        // if another process holds it, route through XPC so there is only ONE writer.
+        // Serialize offline/live restore with install/uninstall via root-owned lifecycle.lock (P1-01).
         do {
-            let restoredTarget: Bool = try store.withExclusiveOfflineLock {
-                let pmset = PmsetClient()
-                var state = store.loadState()
-                let target = state.pendingRestoreTarget ?? state.originalDisableSleep ?? false
-
-                state.pendingRestoreTarget = target
-                state.pendingConfigReset = true
-                state.manualRecoveryInProgress = true
-                state.pendingEmergencySleep = false
-                state.updatedAt = Date()
-                var postCommitErrors: [String] = []
-                defer {
-                    if !postCommitErrors.isEmpty {
-                        fputs("Warning: offline restore durability sync reported errors: \(postCommitErrors.joined(separator: "; "))\n", stderr)
-                    }
-                }
+            try store.withExclusiveLifecycleLock(timeoutSeconds: 10.0) {
                 do {
-                    try store.saveState(state)
-                } catch {
-                    if (error as? PostCommitError)?.isPostCommitFailure == true {
-                        postCommitErrors.append("intent sync warning: \(error.localizedDescription)")
-                    } else {
-                        throw error
+                    let restoredTarget: Bool = try store.withExclusiveOfflineLock {
+                        let pmset = PmsetClient()
+                        var state = store.loadState()
+                        let target = state.pendingRestoreTarget ?? state.originalDisableSleep ?? false
+
+                        state.pendingRestoreTarget = target
+                        state.pendingConfigReset = true
+                        state.manualRecoveryInProgress = true
+                        state.pendingEmergencySleep = false
+                        state.updatedAt = Date()
+                        var postCommitErrors: [String] = []
+                        defer {
+                            if !postCommitErrors.isEmpty {
+                                fputs("Warning: offline restore durability sync reported errors: \(postCommitErrors.joined(separator: "; "))\n", stderr)
+                            }
+                        }
+                        do {
+                            try store.saveState(state)
+                        } catch {
+                            if (error as? PostCommitError)?.isPostCommitFailure == true {
+                                postCommitErrors.append("intent sync warning: \(error.localizedDescription)")
+                            } else {
+                                throw error
+                            }
+                        }
+
+                        try pmset.setSleepDisabled(target)
+
+                        var cfg = store.loadConfig()
+                        cfg.enabled = false
+                        cfg.deadline = nil
+                        cfg.untilUnplug = false
+                        cfg.sessionBootID = nil
+                        cfg.updatedAt = Date()
+                        do {
+                            try store.saveConfig(cfg)
+                        } catch {
+                            if (error as? PostCommitError)?.isPostCommitFailure == true {
+                                postCommitErrors.append("config sync warning: \(error.localizedDescription)")
+                            } else {
+                                throw error
+                            }
+                        }
+
+                        let livePower = PowerSourceMonitor.readCurrentSnapshot()
+                        let liveThermal = SystemInfo.currentThermalLevel()
+                        let preservedLowBatt: Bool = {
+                            guard state.lowBatteryLatched else { return false }
+                            guard livePower.isValid else { return true }
+                            let recoveredByAC = livePower.onAC
+                            let recoveredByPct = (livePower.percent ?? -1) >= cfg.recoveryBatteryThreshold
+                            return !(recoveredByAC || recoveredByPct)
+                        }()
+                        let preservedThermal: Bool = {
+                            guard state.thermalLatched else { return false }
+                            return liveThermal != .nominal
+                        }()
+                        do {
+                            try store.saveState(PersistedState(
+                                lowBatteryLatched: preservedLowBatt,
+                                thermalLatched: preservedThermal,
+                                updatedAt: Date()
+                            ))
+                        } catch {
+                            if (error as? PostCommitError)?.isPostCommitFailure == true {
+                                postCommitErrors.append("cleanup sync warning: \(error.localizedDescription)")
+                            } else {
+                                throw error
+                            }
+                        }
+                        return target
+                    }
+                    print("Restored SleepDisabled=\(restoredTarget ? 1 : 0) offline and reset Hodor config to off.")
+                } catch StateStoreError.daemonLockBusy {
+                    do {
+                        let (ok, errMsg) = try XPCClient().restoreAndReset()
+                        if ok {
+                            let actual = PmsetClient().readSleepDisabled().map { $0 ? "1" : "0" } ?? "unknown"
+                            print("Restored SleepDisabled=\(actual) via live daemon and reset Hodor config to off.")
+                        } else {
+                            fputs("Error: daemon restore failed: \(errMsg ?? "unknown error")\n", stderr)
+                            exit(1)
+                        }
+                    } catch {
+                        fputs("Error: daemon lock is busy and XPC failed (\(error)); bootout daemon first or retry.\n", stderr)
+                        exit(1)
                     }
                 }
-
-                try pmset.setSleepDisabled(target)
-
-                var cfg = store.loadConfig()
-                cfg.enabled = false
-                cfg.deadline = nil
-                cfg.untilUnplug = false
-                cfg.sessionBootID = nil
-                cfg.updatedAt = Date()
-                do {
-                    try store.saveConfig(cfg)
-                } catch {
-                    if (error as? PostCommitError)?.isPostCommitFailure == true {
-                        postCommitErrors.append("config sync warning: \(error.localizedDescription)")
-                    } else {
-                        throw error
-                    }
-                }
-
-                // P1-R4-07 & P2-R5-03: Preserve active protection hysteresis across offline manual restore,
-                // re-evaluating release conditions against live telemetry (fail-closed if unavailable).
-                let livePower = PowerSourceMonitor.readCurrentSnapshot()
-                let liveThermal = SystemInfo.currentThermalLevel()
-                let preservedLowBatt: Bool = {
-                    guard state.lowBatteryLatched else { return false }
-                    guard livePower.isValid else { return true }
-                    let recoveredByAC = livePower.onAC
-                    let recoveredByPct = (livePower.percent ?? -1) >= cfg.recoveryBatteryThreshold
-                    return !(recoveredByAC || recoveredByPct)
-                }()
-                let preservedThermal: Bool = {
-                    guard state.thermalLatched else { return false }
-                    return liveThermal != .nominal
-                }()
-                do {
-                    try store.saveState(PersistedState(
-                        lowBatteryLatched: preservedLowBatt,
-                        thermalLatched: preservedThermal,
-                        updatedAt: Date()
-                    ))
-                } catch {
-                    if (error as? PostCommitError)?.isPostCommitFailure == true {
-                        postCommitErrors.append("cleanup sync warning: \(error.localizedDescription)")
-                    } else {
-                        throw error
-                    }
-                }
-                return target
-            }
-            print("Restored SleepDisabled=\(restoredTarget ? 1 : 0) offline and reset Hodor config to off.")
-        } catch StateStoreError.daemonLockBusy {
-            do {
-                let (ok, errMsg) = try XPCClient().restoreAndReset()
-                if ok {
-                    let actual = PmsetClient().readSleepDisabled().map { $0 ? "1" : "0" } ?? "unknown"
-                    print("Restored SleepDisabled=\(actual) via live daemon and reset Hodor config to off.")
-                } else {
-                    fputs("Error: daemon restore failed: \(errMsg ?? "unknown error")\n", stderr)
-                    exit(1)
-                }
-            } catch {
-                fputs("Error: daemon lock is busy and XPC failed (\(error)); bootout daemon first or retry.\n", stderr)
-                exit(1)
             }
         } catch {
             fputs("Error: offline restore failed: \(error.localizedDescription)\n", stderr)
@@ -382,24 +388,54 @@ struct HodorCLI {
         }
     }
 
-    /// Transactional daemon installation with strict pre-flight backup & verified rollback (P1-R3-08).
+    /// Transactional, serialized daemon installation with:
+    /// - root-owned `lifecycle.lock` mutual exclusion (P1-01)
+    /// - exclusive `daemon.lock` ownership across offline replacement until bootstrap handoff (P1-01)
+    /// - phase-aware rollback that never overwrites files if pre-replacement lock acquisition failed (P1-02)
+    /// - single-FD atomic binary copy + verified quarantine removal (P0-01, P1-04)
+    /// - bounded post-bootstrap readiness check (launchd + XPC PID/version/build/SHA-256) before deleting backups (P1-04)
     private static func installDaemon() {
         requireRoot(for: "hodor install")
-        let selfPath = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.path
-        let fm = FileManager.default
+        guard let selfPath = BinaryIdentity.currentExecutablePath() else {
+            fputs("Error: unable to resolve current executable path.\n", stderr)
+            exit(1)
+        }
 
+        let store = StateStore()
+
+        do {
+            try store.withExclusiveLifecycleLock(timeoutSeconds: 10.0) {
+                performSerializedInstall(
+                    selfPath: selfPath,
+                    store: store
+                )
+            }
+        } catch {
+            fputs("Error: cannot start installation: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+    }
+
+    private static func performSerializedInstall(
+        selfPath: String,
+        store: StateStore
+    ) {
+        let fm = FileManager.default
+        var createdSupportDir = false
         let helperDir = URL(fileURLWithPath: HodorConstants.binaryInstallPath).deletingLastPathComponent().path
         let backupBinaryPath = "\(helperDir)/.com.hodor.daemon.bak.\(getpid())"
         var previousPlistData: Data?
+        var previousBinarySHA256: String?
         var hasBinaryBackup = false
-        var installedNewBinary = false
-        var installedNewPlist = false
+        var replacedBinary = false
+        var replacedPlist = false
         var createdSymlink = false
-        var createdSupportDir = false
         var createdInitialConfig = false
-        let store = StateStore()
 
-        // Pre-flight 1: inspect, read, AND validate structure of existing plist (P1-R3-08, P2-R4-02).
+        // Capture pre-install daemon PID (if currently reachable) for post-bootstrap readiness verification.
+        let previousPID: pid_t? = (try? XPCClient().getStatus())?.daemonPID
+
+        // Pre-flight 1: inspect, read, AND validate structure of existing plist.
         var plistStat = stat()
         if lstat(HodorConstants.plistInstallPath, &plistStat) == 0 {
             do {
@@ -415,7 +451,7 @@ struct HodorCLI {
             exit(1)
         }
 
-        // Pre-flight 2: ensure helper directory exists and back up existing binary (abort if backup fails, P1-R3-08).
+        // Pre-flight 2: ensure helper directory exists and back up existing binary before any mutation.
         do {
             if !fm.fileExists(atPath: helperDir) {
                 try fm.createDirectory(atPath: helperDir, withIntermediateDirectories: true)
@@ -428,180 +464,375 @@ struct HodorCLI {
 
         var binStat = stat()
         if lstat(HodorConstants.binaryInstallPath, &binStat) == 0 {
-            let bakCode = runTool("/usr/bin/install", [
-                "-m", "755", "-o", "root", "-g", "wheel",
-                HodorConstants.binaryInstallPath, backupBinaryPath
-            ])
-            guard bakCode == 0 else {
-                fputs("Error: failed to back up existing binary before install (exit \(bakCode)); aborting without changes.\n", stderr)
+            do {
+                previousBinarySHA256 = try BinaryIdentity.copyRegularFileAtomically(
+                    from: HodorConstants.binaryInstallPath,
+                    to: backupBinaryPath,
+                    mode: 0o755,
+                    ownerUID: 0,
+                    ownerGID: 0
+                )
+                hasBinaryBackup = true
+            } catch {
+                fputs("Error: failed to back up existing binary before install (\(error.localizedDescription)); aborting without changes.\n", stderr)
                 exit(1)
             }
-            hasBinaryBackup = true
         } else if errno != ENOENT {
             fputs("Error: cannot inspect existing binary (\(String(cString: strerror(errno)))); aborting install.\n", stderr)
             exit(1)
         }
 
-        func rollbackPreviousInstall() {
-            var rollbackClean = true
+        var heldDaemonLock: DaemonLockHandle?
+        func releaseHeldDaemonLock() {
+            heldDaemonLock?.release()
+            heldDaemonLock = nil
+        }
+        defer { releaseHeldDaemonLock() }
+
+        /// Phase 1 recovery (before any file was replaced): keep existing files untouched,
+        /// discard unnecessary backup, and reconcile launchd registration separately (P1-02, R3-P1-02).
+        func reconcilePreReplacementFailure(reason: String) -> Never {
+            releaseHeldDaemonLock()
             if hasBinaryBackup {
-                let restoreCode = runTool("/usr/bin/install", [
-                    "-m", "755", "-o", "root", "-g", "wheel",
-                    backupBinaryPath, HodorConstants.binaryInstallPath
-                ])
-                if restoreCode == 0 {
-                    try? fm.removeItem(atPath: backupBinaryPath)
-                    hasBinaryBackup = false
+                try? fm.removeItem(atPath: backupBinaryPath)
+                hasBinaryBackup = false
+            }
+            var serviceNote = "Existing installation files were left untouched."
+            if previousPlistData != nil {
+                if isServiceRegisteredInLaunchd() {
+                    serviceNote += " Previous LaunchDaemon remains registered."
                 } else {
-                    rollbackClean = false
-                    fputs("Warning: rollback failed to restore binary (exit \(restoreCode)); backup retained at \(backupBinaryPath).\n", stderr)
+                    let reBoot = runTool("/bin/launchctl", ["bootstrap", "system", HodorConstants.plistInstallPath])
+                    if !reBoot.timedOut && reBoot.exitCode == 0 && isServiceRegisteredInLaunchd() {
+                        serviceNote += " Previous LaunchDaemon was re-bootstrapped and verified."
+                    } else {
+                        serviceNote += " Warning: previous LaunchDaemon could not be re-bootstrapped (exit \(reBoot.exitCode)); run `sudo hodor install` again once the previous process exits."
+                    }
                 }
-            } else if installedNewBinary {
+            }
+            fputs("Error: \(reason) \(serviceNote)\n", stderr)
+            exit(1)
+        }
+
+        /// Phase 2 rollback (after binary/plist replacement began): stop any partially-started new job,
+        /// establish exclusive daemon.lock ownership BEFORE any file mutation, restore backups,
+        /// re-bootstrap previous plist, and verify restored daemon XPC readiness (P1-02a, P1-02b).
+        func rollbackPostReplacement(reason: String) -> Never {
+            var rollbackVerified = true
+
+            // Require exclusive daemon.lock ownership before mutating any installed files (P1-02a).
+            if heldDaemonLock == nil {
+                let rollbackBootout = runTool("/bin/launchctl", ["bootout", "system/\(HodorConstants.launchDaemonLabel)"])
+                guard !rollbackBootout.timedOut && (rollbackBootout.exitCode == 0 || rollbackBootout.exitCode == 3 || rollbackBootout.exitCode == 113) else {
+                    fputs("Error: \(reason) Rollback aborted before mutating files because launchctl bootout failed (exit \(rollbackBootout.exitCode), timedOut=\(rollbackBootout.timedOut)). Backup retained at \(backupBinaryPath).\n", stderr)
+                    exit(1)
+                }
                 do {
-                    try fm.removeItem(atPath: HodorConstants.binaryInstallPath)
+                    heldDaemonLock = try store.acquireDaemonLockLease(timeoutSeconds: 3.0)
                 } catch {
-                    rollbackClean = false
-                    fputs("Warning: rollback failed to remove newly installed binary: \(error.localizedDescription)\n", stderr)
+                    fputs("Error: \(reason) Rollback aborted before mutating files because exclusive daemon.lock could not be acquired (\(error.localizedDescription)). Backup retained at \(backupBinaryPath).\n", stderr)
+                    exit(1)
                 }
+            }
+
+            if replacedBinary {
+                if hasBinaryBackup {
+                    do {
+                        _ = try BinaryIdentity.copyRegularFileAtomically(
+                            from: backupBinaryPath,
+                            to: HodorConstants.binaryInstallPath,
+                            mode: 0o755,
+                            ownerUID: 0,
+                            ownerGID: 0
+                        )
+                        try? fm.removeItem(atPath: backupBinaryPath)
+                        hasBinaryBackup = false
+                    } catch {
+                        rollbackVerified = false
+                        fputs("Warning: rollback failed to restore binary (\(error.localizedDescription)); backup retained at \(backupBinaryPath).\n", stderr)
+                    }
+                } else {
+                    do {
+                        try removeItemIfPresent(atPath: HodorConstants.binaryInstallPath)
+                    } catch {
+                        rollbackVerified = false
+                        fputs("Warning: rollback failed to remove newly installed binary: \(error.localizedDescription)\n", stderr)
+                    }
+                }
+            } else if hasBinaryBackup {
+                try? fm.removeItem(atPath: backupBinaryPath)
+                hasBinaryBackup = false
             }
 
             if createdSymlink {
                 do {
                     try removeConvenienceSymlinkIfOurs()
                 } catch {
-                    rollbackClean = false
+                    rollbackVerified = false
                     fputs("Warning: rollback failed to remove convenience symlink: \(error.localizedDescription)\n", stderr)
                 }
             }
 
-            if let prev = previousPlistData {
-                do {
-                    try prev.write(to: URL(fileURLWithPath: HodorConstants.plistInstallPath), options: .atomic)
-                    try fm.setAttributes([
-                        .posixPermissions: 0o644,
-                        .ownerAccountID: 0,
-                        .groupOwnerAccountID: 0,
-                    ], ofItemAtPath: HodorConstants.plistInstallPath)
-                    let reBoot = runTool("/bin/launchctl", ["bootstrap", "system", HodorConstants.plistInstallPath])
-                    if reBoot != 0 {
-                        rollbackClean = false
-                        fputs("Warning: rollback restored plist but re-bootstrap failed (exit \(reBoot)).\n", stderr)
+            if replacedPlist {
+                if let prev = previousPlistData {
+                    do {
+                        try prev.write(to: URL(fileURLWithPath: HodorConstants.plistInstallPath), options: .atomic)
+                        try fm.setAttributes([
+                            .posixPermissions: 0o644,
+                            .ownerAccountID: 0,
+                            .groupOwnerAccountID: 0,
+                        ], ofItemAtPath: HodorConstants.plistInstallPath)
+                    } catch {
+                        rollbackVerified = false
+                        fputs("Warning: rollback failed to restore previous plist: \(error.localizedDescription)\n", stderr)
                     }
-                } catch {
-                    rollbackClean = false
-                    fputs("Warning: rollback failed to restore previous plist: \(error.localizedDescription)\n", stderr)
-                }
-            } else if installedNewPlist {
-                do {
-                    try fm.removeItem(atPath: HodorConstants.plistInstallPath)
-                } catch {
-                    rollbackClean = false
-                    fputs("Warning: rollback failed to remove newly installed plist: \(error.localizedDescription)\n", stderr)
+                } else {
+                    do {
+                        try removeItemIfPresent(atPath: HodorConstants.plistInstallPath)
+                    } catch {
+                        rollbackVerified = false
+                        fputs("Warning: rollback failed to remove newly installed plist: \(error.localizedDescription)\n", stderr)
+                    }
                 }
             }
 
-            // P2-R4-02: Clean up freshly created config & support directory on failed fresh install.
             if createdInitialConfig {
                 do {
                     try removeItemIfPresent(atPath: store.configURL.path)
                 } catch {
-                    rollbackClean = false
+                    rollbackVerified = false
                     fputs("Warning: rollback failed to remove initial config.json: \(error.localizedDescription)\n", stderr)
                 }
             }
             if createdSupportDir {
-                do {
-                    try removeItemIfPresent(atPath: store.directoryURL.path)
-                } catch {
-                    rollbackClean = false
-                    fputs("Warning: rollback failed to remove newly created support directory: \(error.localizedDescription)\n", stderr)
+                // Only remove the support directory if it is empty (`rmdir`) and we atomically created it under daemon.lock.
+                if rmdir(store.directoryURL.path) != 0 && errno != ENOENT {
+                    rollbackVerified = false
+                    fputs("Warning: rollback could not remove newly created support directory (\(String(cString: strerror(errno)))).\n", stderr)
                 }
             }
 
-            if !rollbackClean {
-                fputs("Error: rollback encountered errors; inspect warnings above.\n", stderr)
+            // Release daemon.lock before re-bootstrapping previous service.
+            releaseHeldDaemonLock()
+
+            if previousPlistData != nil {
+                let reBoot = runTool("/bin/launchctl", ["bootstrap", "system", HodorConstants.plistInstallPath])
+                let restoredReady = !reBoot.timedOut && reBoot.exitCode == 0 && verifyRestoredDaemonReadiness(
+                    expectedSHA256: previousBinarySHA256,
+                    timeoutSeconds: 5.0
+                )
+                if !restoredReady {
+                    rollbackVerified = false
+                    fputs("Warning: rollback restored files but failed to verify previous LaunchDaemon XPC readiness (bootstrap exit \(reBoot.exitCode), timedOut=\(reBoot.timedOut)).\n", stderr)
+                }
             }
+
+            if rollbackVerified {
+                fputs("Error: \(reason) Rollback completed and previous state verified.\n", stderr)
+            } else {
+                fputs("Error: \(reason) Rollback encountered errors; inspect warnings above.\n", stderr)
+            }
+            exit(1)
+        }
+
+        // Phase 1: Unload existing job and acquire exclusive daemon.lock within 3.0s monotonic deadline.
+        let bootout = runTool("/bin/launchctl", ["bootout", "system/\(HodorConstants.launchDaemonLabel)"])
+        if bootout.timedOut || !(bootout.exitCode == 0 || bootout.exitCode == 3 || bootout.exitCode == 113) {
+            reconcilePreReplacementFailure(
+                reason: "launchctl bootout failed (exit \(bootout.exitCode), timedOut=\(bootout.timedOut))."
+            )
         }
 
         do {
-            // Unload existing job cleanly before replacing binary/plist; validate bootout exit code (P1-R3-08).
-            let bootoutCode = runTool("/bin/launchctl", ["bootout", "system/\(HodorConstants.launchDaemonLabel)"])
-            guard bootoutCode == 0 || bootoutCode == 3 || bootoutCode == 113 else {
-                if hasBinaryBackup { try? fm.removeItem(atPath: backupBinaryPath) }
-                fputs("Error: launchctl bootout failed with exit \(bootoutCode); aborting install.\n", stderr)
-                exit(1)
-            }
+            heldDaemonLock = try store.acquireDaemonLockLease(timeoutSeconds: 3.0)
+        } catch {
+            reconcilePreReplacementFailure(
+                reason: "previous daemon did not release daemon.lock within 3s after bootout (\(error.localizedDescription))."
+            )
+        }
 
-            // Avoid copying binary onto itself if invoked from the installed helper path (P1-12).
+        // Phase 2: Replace binary & plist while holding exclusive daemon.lock.
+        do {
+            let expectedInstalledSHA256: String
             let resolvedSelf = URL(fileURLWithPath: selfPath).resolvingSymlinksInPath().path
             let resolvedDest = URL(fileURLWithPath: HodorConstants.binaryInstallPath).resolvingSymlinksInPath().path
             if resolvedSelf != resolvedDest {
-                let installCode = runTool("/usr/bin/install", [
-                    "-m", "755", "-o", "root", "-g", "wheel",
-                    selfPath, HodorConstants.binaryInstallPath
-                ])
-                guard installCode == 0 else {
-                    rollbackPreviousInstall()
-                    fputs("Error: failed to install binary to \(HodorConstants.binaryInstallPath); rolled back.\n", stderr)
-                    exit(1)
+                expectedInstalledSHA256 = try BinaryIdentity.copyRegularFileAtomically(
+                    from: selfPath,
+                    to: HodorConstants.binaryInstallPath,
+                    mode: 0o755,
+                    ownerUID: 0,
+                    ownerGID: 0
+                )
+                replacedBinary = true
+            } else {
+                guard let existingHash = BinaryIdentity.sha256Hex(atPath: HodorConstants.binaryInstallPath) else {
+                    rollbackPostReplacement(reason: "unable to compute SHA-256 of installed binary.")
                 }
-                installedNewBinary = true
+                expectedInstalledSHA256 = existingHash
+            }
+
+            // Clear quarantine xattr explicitly: accept 0 or ENOATTR, fail on any other error (P1-04).
+            if removexattr(HodorConstants.binaryInstallPath, "com.apple.quarantine", XATTR_NOFOLLOW) != 0 {
+                let err = errno
+                if err != ENOATTR {
+                    rollbackPostReplacement(
+                        reason: "failed to clear com.apple.quarantine on installed binary (\(String(cString: strerror(err))), errno=\(err))."
+                    )
+                }
             }
 
             createdSymlink = installConvenienceSymlinkIfSafe()
 
             let plistData = Data(launchDaemonPlistXML().utf8)
             try plistData.write(to: URL(fileURLWithPath: HodorConstants.plistInstallPath), options: .atomic)
-            installedNewPlist = true
+            replacedPlist = true
             try fm.setAttributes([
                 .posixPermissions: 0o644,
                 .ownerAccountID: 0,
                 .groupOwnerAccountID: 0,
             ], ofItemAtPath: HodorConstants.plistInstallPath)
 
-            let supportDirExisted = fm.fileExists(atPath: store.directoryURL.path)
-            try store.ensureDirectory()
-            if !supportDirExisted {
-                createdSupportDir = true
-            }
+            createdSupportDir = try store.ensureDirectoryTrackingCreation()
             if !fm.fileExists(atPath: store.configURL.path) {
                 try store.saveConfig(HodorConfig(enabled: false))
                 createdInitialConfig = true
             }
 
-            let bootCode = runTool("/bin/launchctl", ["bootstrap", "system", HodorConstants.plistInstallPath])
-            guard bootCode == 0 else {
-                rollbackPreviousInstall()
-                fputs("Error: launchctl bootstrap failed (exit \(bootCode)); rolled back previous installation.\n", stderr)
-                exit(1)
+            // Controlled handoff: release daemon.lock ONLY immediately before launchctl bootstrap.
+            releaseHeldDaemonLock()
+
+            let boot = runTool("/bin/launchctl", ["bootstrap", "system", HodorConstants.plistInstallPath])
+            if !boot.timedOut && boot.exitCode != 0 {
+                rollbackPostReplacement(reason: "launchctl bootstrap failed (exit \(boot.exitCode)).")
             }
 
+            // Keep backups until bounded readiness check confirms launchd registration + fresh PID + version/build/SHA-256 (P1-04).
+            guard let verifiedSnap = verifyInstalledDaemonReadiness(
+                expectedSHA256: expectedInstalledSHA256,
+                previousPID: previousPID,
+                timeoutSeconds: 5.0
+            ) else {
+                let timeoutDetail = boot.timedOut ? " (launchctl bootstrap timed out)" : ""
+                rollbackPostReplacement(
+                    reason: "installed daemon failed post-bootstrap readiness verification within 5s\(timeoutDetail)."
+                )
+            }
+
+            // Readiness confirmed — safe to discard backup now.
             if hasBinaryBackup {
                 try? fm.removeItem(atPath: backupBinaryPath)
+                hasBinaryBackup = false
             }
 
-            print("Installed and started \(HodorConstants.launchDaemonLabel) (XPC: \(HodorConstants.machServiceName)).")
+            print("Installed and verified \(HodorConstants.launchDaemonLabel) (pid \(verifiedSnap.daemonPID), v\(HodorVersion.marketingVersion) (\(HodorVersion.buildNumber)), XPC: \(HodorConstants.machServiceName)).")
             print("Binary:  \(HodorConstants.binaryInstallPath)")
             print("Symlink: \(HodorConstants.cliSymlinkPath)")
             print("Plist:   \(HodorConstants.plistInstallPath)")
             print("Admin users can now control Hodor without sudo: `hodor on [--for 1h] [--until-unplug]`")
         } catch {
-            rollbackPreviousInstall()
-            fputs("Error during install: \(error.localizedDescription); rolled back.\n", stderr)
+            rollbackPostReplacement(reason: "error during install: \(error.localizedDescription).")
+        }
+    }
+
+    private static func isServiceRegisteredInLaunchd(timeoutSeconds: TimeInterval = 5.0) -> Bool {
+        guard timeoutSeconds > 0 else { return false }
+        let res = runTool("/bin/launchctl", ["print", "system/\(HodorConstants.launchDaemonLabel)"], timeoutSeconds: timeoutSeconds)
+        return !res.timedOut && res.exitCode == 0
+    }
+
+    /// Strictly bounded readiness verification for a newly installed daemon: clamps nested launchctl and XPC
+    /// timeouts to the exact remaining outer monotonic budget so total wait never exceeds `timeoutSeconds`.
+    private static func verifyInstalledDaemonReadiness(
+        expectedSHA256: String,
+        previousPID: pid_t?,
+        timeoutSeconds: TimeInterval
+    ) -> HodorStatusSnapshot? {
+        guard timeoutSeconds > 0 else { return nil }
+        let deadlineNanos = DispatchTime.now().uptimeNanoseconds &+ UInt64(timeoutSeconds * 1_000_000_000)
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now >= deadlineNanos { break }
+            let remainingLaunchctl = Double(deadlineNanos - now) / 1_000_000_000.0
+            if remainingLaunchctl <= 0.005 { break }
+            if isServiceRegisteredInLaunchd(timeoutSeconds: min(2.0, remainingLaunchctl)) {
+                let afterLaunchctl = DispatchTime.now().uptimeNanoseconds
+                if afterLaunchctl >= deadlineNanos { break }
+                let remainingXPC = Double(deadlineNanos - afterLaunchctl) / 1_000_000_000.0
+                if remainingXPC <= 0.005 { break }
+                if let snap = try? XPCClient(timeoutSeconds: min(2.0, remainingXPC)).getStatus() {
+                    let pidFresh = snap.daemonPID > 0 && (previousPID == nil || snap.daemonPID != previousPID)
+                    let versionOK = snap.daemonVersion == HodorVersion.marketingVersion
+                        && snap.daemonBuild == HodorVersion.buildNumber
+                    let hashOK = snap.daemonBinarySHA256 == expectedSHA256
+                    if pidFresh && versionOK && hashOK {
+                        return snap
+                    }
+                }
+            }
+            let afterProbe = DispatchTime.now().uptimeNanoseconds
+            if afterProbe >= deadlineNanos { break }
+            let sleepMicros = min(UInt64(150_000), (deadlineNanos - afterProbe) / 1_000)
+            if sleepMicros > 0 {
+                usleep(useconds_t(sleepMicros))
+            }
+        }
+        return nil
+    }
+
+    /// Strictly bounded readiness verification for a rolled-back previous daemon (P1-02b).
+    private static func verifyRestoredDaemonReadiness(
+        expectedSHA256: String?,
+        timeoutSeconds: TimeInterval
+    ) -> Bool {
+        guard timeoutSeconds > 0 else { return false }
+        let deadlineNanos = DispatchTime.now().uptimeNanoseconds &+ UInt64(timeoutSeconds * 1_000_000_000)
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now >= deadlineNanos { break }
+            let remainingLaunchctl = Double(deadlineNanos - now) / 1_000_000_000.0
+            if remainingLaunchctl <= 0.005 { break }
+            if isServiceRegisteredInLaunchd(timeoutSeconds: min(2.0, remainingLaunchctl)) {
+                let afterLaunchctl = DispatchTime.now().uptimeNanoseconds
+                if afterLaunchctl >= deadlineNanos { break }
+                let remainingXPC = Double(deadlineNanos - afterLaunchctl) / 1_000_000_000.0
+                if remainingXPC <= 0.005 { break }
+                if let snap = try? XPCClient(timeoutSeconds: min(2.0, remainingXPC)).getStatus(),
+                   snap.daemonPID > 0 {
+                    if let expectedSHA256, let reportedSHA = snap.daemonBinarySHA256 {
+                        if reportedSHA == expectedSHA256 { return true }
+                    } else {
+                        // Legacy pre-1.0 daemon without SHA-256 metadata responded over XPC.
+                        return true
+                    }
+                }
+            }
+            let afterProbe = DispatchTime.now().uptimeNanoseconds
+            if afterProbe >= deadlineNanos { break }
+            let sleepMicros = min(UInt64(150_000), (deadlineNanos - afterProbe) / 1_000)
+            if sleepMicros > 0 {
+                usleep(useconds_t(sleepMicros))
+            }
+        }
+        return false
+    }
+
+    /// Transactional, serialized, fail-closed uninstall (P0-06, P0-R2-05, P1-01, P1-09, P1-R3-09, P2-R3-06).
+    private static func uninstallDaemon() {
+        requireRoot(for: "hodor uninstall")
+        let store = StateStore()
+
+        do {
+            try store.withExclusiveLifecycleLock(timeoutSeconds: 10.0) {
+                performSerializedUninstall(store: store)
+            }
+        } catch {
+            fputs("Error: cannot start uninstall: \(error.localizedDescription)\n", stderr)
             exit(1)
         }
     }
 
-    /// Transactional, fail-closed uninstall (P0-06, P0-R2-05, P1-09, P1-R3-09, P2-R3-06):
-    /// 1. Refuse immediately if recovery state is corrupt, unreadable, or `recoveryRequired`.
-    /// 2. If daemon is running, enter maintenance mode and restore via XPC `prepareUninstall()` (abort on failure).
-    /// 3. Always attempt label-based `launchctl bootout` and validate exit code (only 0, 3, or 113 allowed).
-    /// 4. Acquire exclusive `daemon.lock` for the ENTIRE offline verification & file removal phase.
-    /// 5. Independently verify `SleepDisabled` matches expected/handoff target (or `false` when unrecorded).
-    /// 6. Remove plist, binary, verified symlink, and support directory LAST, distinguishing ENOENT from errors.
-    private static func uninstallDaemon() {
-        requireRoot(for: "hodor uninstall")
-        let store = StateStore()
+    private static func performSerializedUninstall(store: StateStore) {
         let pmset = PmsetClient()
 
         let preStateResult = store.loadStateResult()
@@ -623,8 +854,21 @@ struct HodorCLI {
             ?? preState?.originalDisableSleep
             ?? preState?.uninstallVerifiedTarget
 
-        // 1. Live daemon teardown via maintenance mode.
-        if store.isDaemonLockHeld() {
+        // 1. Live daemon teardown via maintenance mode (if daemon currently holds daemon.lock or legacy lock).
+        var initialDaemonLock: DaemonLockHandle?
+        do {
+            initialDaemonLock = try store.acquireDaemonLockLease()
+        } catch {
+            fputs("Error: cannot inspect daemon.lock before uninstall: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+
+        if let lease = initialDaemonLock {
+            // Daemon is NOT running; release temporarily so bootout can clean any stale launchd registration.
+            lease.release()
+            initialDaemonLock = nil
+        } else {
+            // Daemon IS running; request maintenance-mode restore via XPC.
             do {
                 let (ok, errMsg) = try XPCClient().prepareUninstall()
                 guard ok else {
@@ -637,39 +881,26 @@ struct HodorCLI {
             }
         }
 
-        // 2. Always attempt label-based bootout even if plist was removed externally (P2-R3-06).
-        let bootoutCode = runTool("/bin/launchctl", ["bootout", "system/\(HodorConstants.launchDaemonLabel)"])
-        guard bootoutCode == 0 || bootoutCode == 3 || bootoutCode == 113 else {
-            fputs("Error: launchctl bootout failed with exit code \(bootoutCode). Aborting uninstall.\n", stderr)
+        // 2. Always attempt label-based bootout even if plist was removed externally.
+        let bootout = runTool("/bin/launchctl", ["bootout", "system/\(HodorConstants.launchDaemonLabel)"])
+        guard !bootout.timedOut && (bootout.exitCode == 0 || bootout.exitCode == 3 || bootout.exitCode == 113) else {
+            fputs("Error: launchctl bootout failed (exit \(bootout.exitCode), timedOut=\(bootout.timedOut)). Aborting uninstall.\n", stderr)
             exit(1)
         }
 
-        // 3. Acquire exclusive daemon.lock (waiting up to 3s for daemon exit) and hold through verification & cleanup (P1-09).
-        var acquiredFD: Int32?
-        for attempt in 0..<30 {
-            do {
-                if let fd = try store.acquireDaemonLock() {
-                    acquiredFD = fd
-                    break
-                }
-            } catch {
-                fputs("Error: failed to acquire daemon.lock during uninstall: \(error.localizedDescription)\n", stderr)
-                exit(1)
-            }
-            if attempt < 29 {
-                usleep(100_000)
-            }
-        }
-        guard let lockFD = acquiredFD else {
-            fputs("Error: daemon still holds daemon.lock after bootout; aborting uninstall to retain recovery state.\n", stderr)
+        // 3. Acquire exclusive daemon.lock (and legacy lock if present) within 3.0s monotonic deadline.
+        let lockLease: DaemonLockHandle
+        do {
+            lockLease = try store.acquireDaemonLockLease(timeoutSeconds: 3.0)
+        } catch {
+            fputs("Error: daemon still holds daemon.lock after bootout (\(error.localizedDescription)); aborting uninstall to retain recovery state.\n", stderr)
             exit(1)
         }
         defer {
-            _ = flock(lockFD, LOCK_UN)
-            _ = close(lockFD)
+            lockLease.release()
         }
 
-        // 4. Authoritatively verify final SleepDisabled value before deleting recovery evidence (P1-R3-09).
+        // 4. Authoritatively verify final SleepDisabled value before deleting recovery evidence.
         let postState: PersistedState?
         switch store.loadStateResult() {
         case .missing:
@@ -701,14 +932,12 @@ struct HodorCLI {
                 exit(1)
             }
         } else if let target = verifyTarget {
-            // Confirm kernel matches expected/handoff target (preserves user's original `1` cleanly, P1-R3-09).
             guard let actual = pmset.readSleepDisabled(), actual == target else {
                 fputs("Error: SleepDisabled verification failed (expected \(target ? 1 : 0)). Aborting uninstall.\n", stderr)
                 exit(1)
             }
             print("Verified SleepDisabled=\(target ? 1 : 0).")
         } else {
-            // No ownership or handoff record: require SleepDisabled to be explicitly verified `0` (P0-R2-05).
             guard let actual = pmset.readSleepDisabled(), actual == false else {
                 fputs("Error: SleepDisabled is not verified 0 (and no original=1 record exists). Run `sudo hodor restore` first. Aborting uninstall.\n", stderr)
                 exit(1)
@@ -716,7 +945,7 @@ struct HodorCLI {
             print("Verified SleepDisabled=0 (normal sleep).")
         }
 
-        // 5. Remove files ONLY after verification succeeded; distinguish ENOENT from inspection/removal errors (P2-R3-06).
+        // 5. Remove files ONLY after verification succeeded; distinguish ENOENT from inspection/removal errors.
         do {
             try removeItemIfPresent(atPath: HodorConstants.plistInstallPath)
             try removeItemIfPresent(atPath: HodorConstants.binaryInstallPath)
@@ -784,19 +1013,28 @@ struct HodorCLI {
         try fm.removeItem(atPath: HodorConstants.cliSymlinkPath)
     }
 
+    private struct ToolRunResult {
+        let exitCode: Int32
+        let timedOut: Bool
+    }
+
     @discardableResult
-    private static func runTool(_ path: String, _ args: [String]) -> Int32 {
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: path)
-        task.arguments = args
-        task.standardOutput = FileHandle.nullDevice
-        task.standardError = FileHandle.nullDevice
-        do {
-            try task.run()
-            task.waitUntilExit()
-            return task.terminationStatus
-        } catch {
-            return -1
+    private static func runTool(_ path: String, _ args: [String], timeoutSeconds: TimeInterval = 15.0) -> ToolRunResult {
+        let outcome = PrivilegedHelperRunner.runProcessInOwnGroup(
+            executablePath: path,
+            argvStrings: [path] + args,
+            timeoutSeconds: timeoutSeconds,
+            classifyAppleScriptErrors: false
+        )
+        switch outcome {
+        case .succeeded:
+            return ToolRunResult(exitCode: 0, timedOut: false)
+        case .timedOut:
+            return ToolRunResult(exitCode: -1, timedOut: true)
+        case .failed(let code, _):
+            return ToolRunResult(exitCode: code, timedOut: false)
+        case .cancelled, .authorizationDenied:
+            return ToolRunResult(exitCode: -1, timedOut: false)
         }
     }
 

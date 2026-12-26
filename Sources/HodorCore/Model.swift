@@ -321,6 +321,9 @@ public enum StateLoadResult: Sendable, Equatable {
 
 public struct HodorStatusSnapshot: Codable, Sendable, Equatable {
     public let daemonPID: Int32
+    public let daemonVersion: String?
+    public let daemonBuild: String?
+    public let daemonBinarySHA256: String?
     public let desiredEnabled: Bool
     public let ownedByHodor: Bool
     public let sleepDisabledActual: Bool?
@@ -344,6 +347,9 @@ public struct HodorStatusSnapshot: Codable, Sendable, Equatable {
 
     public init(
         daemonPID: Int32,
+        daemonVersion: String? = nil,
+        daemonBuild: String? = nil,
+        daemonBinarySHA256: String? = nil,
         desiredEnabled: Bool,
         ownedByHodor: Bool,
         sleepDisabledActual: Bool?,
@@ -366,6 +372,9 @@ public struct HodorStatusSnapshot: Codable, Sendable, Equatable {
         lastError: String?
     ) {
         self.daemonPID = daemonPID
+        self.daemonVersion = daemonVersion
+        self.daemonBuild = daemonBuild
+        self.daemonBinarySHA256 = daemonBinarySHA256
         self.desiredEnabled = desiredEnabled
         self.ownedByHodor = ownedByHodor
         self.sleepDisabledActual = sleepDisabledActual
@@ -386,6 +395,61 @@ public struct HodorStatusSnapshot: Codable, Sendable, Equatable {
         self.deadline = deadline
         self.untilUnplug = untilUnplug
         self.lastError = lastError
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case daemonPID
+        case daemonVersion
+        case daemonBuild
+        case daemonBinarySHA256
+        case desiredEnabled
+        case ownedByHodor
+        case sleepDisabledActual
+        case originalDisableSleep
+        case lid
+        case power
+        case display
+        case thermal
+        case lowBatteryLatched
+        case thermalLatched
+        case recoveryRequired
+        case pendingRestore
+        case pendingConfigReset
+        case pendingEmergencySleep
+        case maintenanceMode
+        case lowBatteryThreshold
+        case recoveryBatteryThreshold
+        case deadline
+        case untilUnplug
+        case lastError
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.daemonPID = try c.decode(Int32.self, forKey: .daemonPID)
+        self.daemonVersion = try c.decodeIfPresent(String.self, forKey: .daemonVersion)
+        self.daemonBuild = try c.decodeIfPresent(String.self, forKey: .daemonBuild)
+        self.daemonBinarySHA256 = try c.decodeIfPresent(String.self, forKey: .daemonBinarySHA256)
+        self.desiredEnabled = try c.decode(Bool.self, forKey: .desiredEnabled)
+        self.ownedByHodor = try c.decode(Bool.self, forKey: .ownedByHodor)
+        self.sleepDisabledActual = try c.decodeIfPresent(Bool.self, forKey: .sleepDisabledActual)
+        self.originalDisableSleep = try c.decodeIfPresent(Bool.self, forKey: .originalDisableSleep)
+        self.lid = try c.decode(LidState.self, forKey: .lid)
+        self.power = try c.decode(PowerSnapshot.self, forKey: .power)
+        self.display = try c.decode(DisplayPresence.self, forKey: .display)
+        self.thermal = try c.decode(ThermalLevel.self, forKey: .thermal)
+        self.lowBatteryLatched = try c.decode(Bool.self, forKey: .lowBatteryLatched)
+        self.thermalLatched = try c.decode(Bool.self, forKey: .thermalLatched)
+        self.recoveryRequired = try c.decodeIfPresent(Bool.self, forKey: .recoveryRequired) ?? false
+        self.pendingRestore = try c.decodeIfPresent(Bool.self, forKey: .pendingRestore) ?? false
+        self.pendingConfigReset = try c.decodeIfPresent(Bool.self, forKey: .pendingConfigReset) ?? false
+        self.pendingEmergencySleep = try c.decodeIfPresent(Bool.self, forKey: .pendingEmergencySleep) ?? false
+        self.maintenanceMode = try c.decodeIfPresent(Bool.self, forKey: .maintenanceMode) ?? false
+        self.lowBatteryThreshold = try c.decode(Int.self, forKey: .lowBatteryThreshold)
+        self.recoveryBatteryThreshold = try c.decode(Int.self, forKey: .recoveryBatteryThreshold)
+        self.deadline = try c.decodeIfPresent(Date.self, forKey: .deadline)
+        self.untilUnplug = try c.decode(Bool.self, forKey: .untilUnplug)
+        self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
     }
 }
 

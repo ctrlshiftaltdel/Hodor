@@ -23,6 +23,7 @@ public final class DaemonRunner: XPCCommandHandling, @unchecked Sendable {
     private let powerProvider: @Sendable () -> PowerSnapshot
     private let thermalProvider: @Sendable () -> ThermalLevel
     private let nowProvider: @Sendable () -> Date
+    private let daemonBinarySHA256: String?
     private let workQueue = DispatchQueue(label: "com.hodor.daemon.work")
 
     // Mutable fields strictly confined to `workQueue`:
@@ -38,7 +39,7 @@ public final class DaemonRunner: XPCCommandHandling, @unchecked Sendable {
     private var retryBackoffSeconds: TimeInterval = 2.0
 
     // Main-runloop / lifecycle handles:
-    private var lockFD: Int32 = -1
+    private var daemonLockLease: DaemonLockHandle?
     private var clamshellMonitor: ClamshellMonitor?
     private var powerMonitor: PowerSourceMonitor?
     private var xpcServer: XPCServer?
@@ -55,7 +56,8 @@ public final class DaemonRunner: XPCCommandHandling, @unchecked Sendable {
         lidProvider: @escaping @Sendable () -> LidState = { ClamshellMonitor.readCurrentLidState() },
         powerProvider: @escaping @Sendable () -> PowerSnapshot = { PowerSourceMonitor.readCurrentSnapshot() },
         thermalProvider: @escaping @Sendable () -> ThermalLevel = { SystemInfo.currentThermalLevel() },
-        nowProvider: @escaping @Sendable () -> Date = { Date() }
+        nowProvider: @escaping @Sendable () -> Date = { Date() },
+        daemonBinarySHA256: String? = BinaryIdentity.currentExecutablePath().flatMap { BinaryIdentity.sha256Hex(atPath: $0) }
     ) {
         self.store = store
         self.pmset = pmset
@@ -66,17 +68,18 @@ public final class DaemonRunner: XPCCommandHandling, @unchecked Sendable {
         self.powerProvider = powerProvider
         self.thermalProvider = thermalProvider
         self.nowProvider = nowProvider
+        self.daemonBinarySHA256 = daemonBinarySHA256
         self.state = PersistedState()
     }
 
     public func run() -> Never {
         do {
             try store.ensureDirectory()
-            guard let fd = try store.acquireDaemonLock() else {
+            guard let lease = try store.acquireDaemonLockLease() else {
                 HodorLog.daemon.error("Another Hodor daemon instance already holds daemon.lock; exiting")
                 exit(1)
             }
-            lockFD = fd
+            daemonLockLease = lease
         } catch {
             HodorLog.daemon.error("Failed to initialize support directory/lock: \(error.localizedDescription, privacy: .public)")
             exit(1)
@@ -894,6 +897,9 @@ public final class DaemonRunner: XPCCommandHandling, @unchecked Sendable {
         let actual = knownActual ?? pmset.readSleepDisabled()
         let snapshot = HodorStatusSnapshot(
             daemonPID: getpid(),
+            daemonVersion: HodorVersion.marketingVersion,
+            daemonBuild: HodorVersion.buildNumber,
+            daemonBinarySHA256: daemonBinarySHA256,
             desiredEnabled: cfg.enabled,
             ownedByHodor: state.ownedByHodor,
             sleepDisabledActual: actual,
@@ -1041,10 +1047,8 @@ public final class DaemonRunner: XPCCommandHandling, @unchecked Sendable {
                 }
             }
 
-            if self.lockFD >= 0 {
-                _ = close(self.lockFD)
-                self.lockFD = -1
-            }
+            self.daemonLockLease?.release()
+            self.daemonLockLease = nil
             exit(0)
         }
     }

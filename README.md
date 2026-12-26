@@ -14,40 +14,62 @@ Hodor lets your MacBook stay awake when the lid is closed — even without an ex
   - Automatically releases the hold when macOS reports `.serious` or `.critical` thermal pressure (recovers at `.nominal`).
 - **External display awareness**: Only invokes `pmset displaysleepnow` on lid close when confirmed there is no external display attached; stays hands-off when an external display is connected or topology is unknown.
 - **Timed & auto-off modes**: Supports `--for 30m|1h|2h` (wall-clock deadlines with clock-change and wake re-reconciliation) and `--until-unplug`.
-- **Native SwiftUI menu bar app (`Hodor.app`) + sudo-free CLI**: Communicates with the privileged LaunchDaemon over bidirectional XPC (`com.hodor.daemon.xpc`) with real-time status push and admin-group authorization.
+- **Native SwiftUI menu bar app (`Hodor.app`) + sudo-free CLI**: Communicates with the privileged LaunchDaemon over bidirectional XPC (`com.hodor.daemon.xpc`) with real-time status push, in-app daemon install/upgrade/repair/uninstall, and admin-group authorization.
 - **Fail-closed safe uninstall**: Enters maintenance mode, restores and verifies `SleepDisabled` against the original setting, acquires the exclusive daemon lock, unloads the LaunchDaemon, and removes installed files only after verification succeeds.
 
 ## Requirements
 
 - Apple Silicon Mac (`arm64`)
-- macOS 14.0+
-- Swift 6+ / Xcode Command Line Tools (`xcode-select --install`)
+- macOS 14.0+ (Sonoma / Sequoia)
+- Building from source: Swift 6+ / Xcode Command Line Tools (`xcode-select --install`)
+
+## Quick Install (Release ZIP)
+
+1. Download `Hodor-1.0.0-arm64.zip` from Releases and unzip it — the archive contains only `Hodor.app`.
+2. Move `Hodor.app` into `/Applications/` (required so macOS App Translocation does not sandbox the app in a temporary folder).
+3. **First launch (Gatekeeper for ad-hoc signed builds)**:
+   - **Option A — Graphical (macOS 14 Sonoma)**: Right-click `/Applications/Hodor.app` → **Open** → click **Open** in the dialog.
+   - **Option B — Graphical (macOS 15 Sequoia)**: Double-click `/Applications/Hodor.app` (macOS will block it), then open **System Settings → Privacy & Security**, scroll to the Security section, and click **Open Anyway** next to Hodor.
+   - **Option C — Terminal (macOS 14 & 15)**:
+     ```bash
+     xattr -dr com.apple.quarantine /Applications/Hodor.app
+     open /Applications/Hodor.app
+     ```
+4. Click the Hodor menu bar icon and click **Install Daemon…** — authenticate with Touch ID or your administrator password. Hodor installs `com.hodor.daemon`, starts the LaunchDaemon, and connects automatically.
+
+### In-App Daemon Management
+
+- **Install**: Click **Install Daemon…** from the popover when no daemon is installed.
+- **Upgrade**: When `Hodor.app` bundles a newer version or different daemon binary hash than the running daemon, an **Upgrade Daemon…** banner appears at the top of the popover.
+- **Repair**: If the daemon is stopped or partially installed, click **Repair & Start Daemon…** (or **Settings & Protection → Repair Daemon…**).
+- **Safe Uninstall**: Open **Settings & Protection → Uninstall Daemon…**. Hodor requests a single administrator authorization; cancelling the password prompt makes zero changes. On confirmation, the helper restores and verifies `SleepDisabled`, unloads and removes the LaunchDaemon and support files, and unregisters Launch at Login.
 
 ## Architecture
 
 ```text
 Hodor/
 ├─ Sources/
-│  ├─ HodorCore/       # Pure, side-effect-free Reconciler & transactional ReconcileExecutor
-│  ├─ HodorSystem/     # DaemonRunner, StateStore (atomic + fsync + flock), PmsetClient,
-│  │                   # ClamshellMonitor, PowerSourceMonitor, DisplayProbe, XPCServer/Client
+│  ├─ HodorCore/       # Pure Reconciler, ReconcileExecutor, Version, DaemonInstallationEvaluator
+│  ├─ HodorSystem/     # DaemonRunner, StateStore, PmsetClient, BinaryIdentity,
+│  │                   # PrivilegedHelperRunner, DaemonInstallationInspector, XPCServer/Client
 │  ├─ hodor/           # CLI & LaunchDaemon entrypoint
 │  └─ HodorApp/        # Native SwiftUI MenuBarExtra app (Hodor.app)
 ├─ Tests/
-│  ├─ HodorCoreTests/  # Pure reconciliation & multi-cycle fault-injection tests
-│  └─ HodorSystemTests/# System adapter, lock, storage & daemon transaction tests
+│  ├─ HodorCoreTests/  # Pure reconciliation, snapshot compatibility & installation state tests
+│  └─ HodorSystemTests/# System adapter, lock, storage, BinaryIdentity & privileged runner tests
 ├─ Support/
-│  └─ build-app.sh     # Release build & ad-hoc signing for CLI/daemon + Hodor.app
+│  ├─ build-app.sh     # Release build, version check & ad-hoc signing for CLI/daemon + Hodor.app
+│  └─ release.sh       # Pure Release ZIP packager with dual-engine verification gate
 └─ docs/
    └─ DESIGN.md        # Technical design & phased architecture notes
 ```
 
-## Build & Test
+## Build, Test & Release
 
-Run the full Swift Testing suite (33 tests across `HodorCoreTests` and `HodorSystemTests`):
+Run the full Swift Testing suite:
 
 ```bash
-swift test
+swift test --disable-sandbox --cache-path .build/cache --config-path .build/config --security-path .build/security
 ```
 
 Build and ad-hoc sign both the CLI/daemon binary and `Hodor.app`:
@@ -56,38 +78,18 @@ Build and ad-hoc sign both the CLI/daemon binary and `Hodor.app`:
 ./Support/build-app.sh
 ```
 
-Build outputs:
-- CLI / LaunchDaemon: `.build/release/hodor`
-- Menu Bar App: `.build/release/Hodor.app`
-
-## Install & Usage
-
-### 1. Install the LaunchDaemon
+Build and verify a clean Release ZIP (`dist/Hodor-1.0.0-arm64.zip`, containing only `Hodor.app` with zero `.DS_Store` / `__MACOSX` metadata):
 
 ```bash
-sudo .build/release/hodor install
+./Support/release.sh
 ```
 
-This installs:
-- `/Library/PrivilegedHelperTools/com.hodor.daemon` (`root:wheel`, `0755`)
-- `/Library/LaunchDaemons/com.hodor.daemon.plist` (`root:wheel`, `0644`)
-- `/usr/local/bin/hodor` (convenience symlink if safe)
-- `/Library/Application Support/Hodor/` (atomic state & config store)
+## CLI Usage
 
-### 2. Launch the Menu Bar App
+Once the daemon is running (installed via `Hodor.app` or `sudo .build/release/hodor install`), admin users can control Hodor without `sudo`:
 
 ```bash
-open .build/release/Hodor.app
-```
-
-*(Optional: copy `.build/release/Hodor.app` to `/Applications/` and add it to System Settings → General → Login Items to start at login.)*
-
-### 3. CLI Commands
-
-Once the daemon is running, admin users can control Hodor without `sudo`:
-
-```bash
-hodor status                                     # Show live daemon & hardware status
+hodor status                                     # Show live daemon version & hardware status
 hodor on                                         # Keep awake with lid closed
 hodor on --for 2h                                # Hold for 2 hours
 hodor on --until-unplug                          # Hold until AC power is unplugged

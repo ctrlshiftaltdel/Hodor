@@ -11,6 +11,7 @@ public enum HodorConstants {
     public static let plistInstallPath = "/Library/LaunchDaemons/com.hodor.daemon.plist"
     public static let cliSymlinkPath = "/usr/local/bin/hodor"
     public static let defaultSupportDirectory = "/Library/Application Support/Hodor"
+    public static let defaultLockDirectory = "/private/var/run/hodor"
 }
 
 public enum HodorLog {

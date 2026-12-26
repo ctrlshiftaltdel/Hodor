@@ -162,10 +162,15 @@ struct SystemTests {
         #expect(PmsetClient.parseSleepDisabled(from: "SleepDisabled 0\nSleepDisabled 1\n") == nil)
     }
 
+    private static func makeProjectTempDir(prefix: String) -> URL {
+        URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+            .appendingPathComponent(".build/test-tmp", isDirectory: true)
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+    }
+
     @Test("P0-02, P0-R2-03 & P1-03: StateStore backup recovery and missing-primary rejection")
     func testStateStoreLoadAndBackupRecovery() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hodor-test-\(UUID().uuidString)", isDirectory: true)
+        let tmpDir = Self.makeProjectTempDir(prefix: "hodor-test")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
         let store = StateStore(directoryPath: tmpDir.path)
@@ -206,8 +211,7 @@ struct SystemTests {
 
     @Test("P1-09: StateStore exclusive daemon lock prevents duplicate daemon instances and offline races")
     func testDaemonExclusiveLock() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hodor-lock-\(UUID().uuidString)", isDirectory: true)
+        let tmpDir = Self.makeProjectTempDir(prefix: "hodor-lock")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
         let store = StateStore(directoryPath: tmpDir.path)
@@ -228,7 +232,10 @@ struct SystemTests {
         }
         #expect(caughtBusy == true)
 
-        if let fd { _ = close(fd) }
+        if let fd {
+            _ = flock(fd, LOCK_UN)
+            _ = close(fd)
+        }
         #expect(store.isDaemonLockHeld() == false)
 
         let result = try store.withExclusiveOfflineLock { 42 }
@@ -237,8 +244,7 @@ struct SystemTests {
 
     @Test("P1-R3-11: StateStore rejects non-regular FIFO config file without blocking")
     func testStateStoreRejectsFIFOWithoutBlocking() throws {
-        let tmpDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("hodor-fifo-\(UUID().uuidString)", isDirectory: true)
+        let tmpDir = Self.makeProjectTempDir(prefix: "hodor-fifo")
         defer { try? FileManager.default.removeItem(at: tmpDir) }
 
         let store = StateStore(directoryPath: tmpDir.path)

@@ -12,18 +12,49 @@ public struct HodorPopoverView: View {
         VStack(alignment: .leading, spacing: 12) {
             headerSection
 
+            if let opTitle = vm.privilegedOperationTitle {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text(opTitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(8)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+            }
+
+            if vm.installationState == .appTranslocated {
+                translocatedBanner
+            } else if vm.installationState == .helperMissingInBundle {
+                bannerView(
+                    icon: "exclamationmark.octagon.fill",
+                    color: .red,
+                    text: "Bundled daemon helper is missing from Hodor.app. Re-download or rebuild the app bundle."
+                )
+            } else if case .identityUnverifiable(let reason) = vm.installationState {
+                bannerView(
+                    icon: "exclamationmark.shield.fill",
+                    color: .red,
+                    text: "\(reason) Re-download Hodor.app before installing."
+                )
+            } else if case .upgradeRequired(let installedVer, let bundledVer) = vm.installationState, vm.isConnected {
+                upgradeBanner(installedVersion: installedVer, bundledVersion: bundledVer)
+            } else if case .downgradeAvailable(let installedVer, let bundledVer) = vm.installationState, vm.isConnected {
+                downgradeBanner(installedVersion: installedVer, bundledVersion: bundledVer)
+            } else if case .reinstallRequired(let ver) = vm.installationState, vm.isConnected {
+                reinstallBanner(version: ver)
+            }
+
             if let snap = vm.snapshot, vm.isConnected {
                 if snap.recoveryRequired {
-                    bannerView(
-                        icon: "exclamationmark.octagon.fill",
-                        color: .red,
-                        text: "Recovery state could not be verified. Run `sudo hodor restore` before enabling."
-                    )
+                    recoveryRequiredBanner
                 } else if snap.maintenanceMode {
                     bannerView(
                         icon: "wrench.and.screwdriver.fill",
                         color: .orange,
-                        text: "Uninstall prepared (auto-resumes after 5m if cancelled). Run the copied `sudo` command in Terminal."
+                        text: "Uninstall maintenance mode active (auto-resumes after 5m if cancelled)."
                     )
                 } else if snap.pendingRestore {
                     bannerView(
@@ -70,6 +101,9 @@ public struct HodorPopoverView: View {
             if let err = vm.errorBanner {
                 bannerView(icon: "xmark.octagon.fill", color: .red, text: err)
             }
+            if let warn = vm.warningBanner {
+                bannerView(icon: "exclamationmark.triangle.fill", color: .orange, text: warn)
+            }
             if let info = vm.statusBanner {
                 bannerView(icon: "checkmark.circle.fill", color: .green, text: info)
             }
@@ -78,9 +112,21 @@ public struct HodorPopoverView: View {
             footerSection
         }
         .padding(14)
-        .frame(width: 310)
-        .onAppear { vm.isPopoverVisible = true }
-        .onDisappear { vm.isPopoverVisible = false }
+        .frame(width: 320)
+        .onAppear { vm.popoverOpened() }
+        .onDisappear { vm.popoverClosed() }
+        .confirmationDialog(
+            "Downgrade Hodor Daemon?",
+            isPresented: $vm.showDowngradeAlert,
+            titleVisibility: .visible
+        ) {
+            Button("Downgrade to v\(HodorVersion.marketingVersion)…", role: .destructive) {
+                vm.downgradeDaemon()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The installed daemon (v\(vm.downgradeDialogInstalledVersion)) is newer than this app (v\(HodorVersion.marketingVersion)). Continue only if you intentionally want to replace it with the older version.")
+        }
     }
 
     private var headerSection: some View {
@@ -91,8 +137,13 @@ public struct HodorPopoverView: View {
                 .frame(width: 28, height: 28)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Hodor")
-                    .font(.headline)
+                HStack(spacing: 4) {
+                    Text("Hodor")
+                        .font(.headline)
+                    Text("v\(HodorVersion.marketingVersion)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 Text(vm.statusTitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -119,6 +170,120 @@ public struct HodorPopoverView: View {
         }
     }
 
+    private var translocatedBanner: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "folder.badge.questionmark")
+                    .foregroundStyle(.orange)
+                    .font(.caption)
+                Text("Hodor is running from a temporary macOS security location. Move Hodor.app into /Applications and reopen it to install or manage the background daemon.")
+                    .font(.caption2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button {
+                vm.openApplicationsFolder()
+            } label: {
+                Label("Open Applications Folder", systemImage: "folder")
+                    .font(.caption)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func upgradeBanner(installedVersion: String?, bundledVersion: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "arrow.up.circle.fill")
+                    .foregroundStyle(.blue)
+                    .font(.caption)
+                let currentLabel = installedVersion.map { "v\($0)" } ?? "older build"
+                Text("Background daemon update available (\(currentLabel) → v\(bundledVersion)).")
+                    .font(.caption2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button("Upgrade Daemon…") {
+                vm.upgradeDaemon()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(vm.isAnyOperationBusy)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func downgradeBanner(installedVersion: String, bundledVersion: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .foregroundStyle(.orange)
+                    .font(.caption)
+                Text("Installed daemon (v\(installedVersion)) is newer than this app (v\(bundledVersion)).")
+                    .font(.caption2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button("Downgrade Daemon…") {
+                vm.showDowngradeAlert = true
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(vm.isAnyOperationBusy)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func reinstallBanner(version: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                    .foregroundStyle(.blue)
+                    .font(.caption)
+                Text("Installed daemon binary differs from this app bundle (v\(version)).")
+                    .font(.caption2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button("Sync Daemon Binary…") {
+                vm.reinstallDaemon()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(vm.isAnyOperationBusy)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var recoveryRequiredBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "exclamationmark.octagon.fill")
+                    .foregroundStyle(.red)
+                    .font(.caption)
+                Text("Recovery state could not be verified. Restore macOS sleep settings and reset Hodor before enabling.")
+                    .font(.caption2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Button("Restore & Reset…") {
+                vm.restoreAndResetPrivileged()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .controlSize(.small)
+            .disabled(vm.isAnyOperationBusy)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+    }
+
     private func primaryControlSection(snap: HodorStatusSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Button(action: { vm.toggleHold() }) {
@@ -132,7 +297,7 @@ public struct HodorPopoverView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint((vm.isHolding || snap.desiredEnabled) ? .orange : .accentColor)
-            .disabled(vm.isBusy || snap.recoveryRequired || snap.maintenanceMode)
+            .disabled(vm.isAnyOperationBusy || snap.recoveryRequired || snap.maintenanceMode)
 
             HStack(spacing: 6) {
                 ForEach(HoldPreset.allCases) { preset in
@@ -142,7 +307,7 @@ public struct HodorPopoverView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .tint(isPresetActive(preset, snap: snap) ? .accentColor : nil)
-                    .disabled(vm.isBusy || snap.recoveryRequired || snap.maintenanceMode)
+                    .disabled(vm.isAnyOperationBusy || snap.recoveryRequired || snap.maintenanceMode)
                 }
             }
         }
@@ -208,7 +373,7 @@ public struct HodorPopoverView: View {
                     step: 1
                 )
                 .font(.caption)
-                .disabled(vm.isBusy || snap.maintenanceMode)
+                .disabled(vm.isAnyOperationBusy || snap.maintenanceMode)
 
                 Stepper(
                     "Recovery Threshold: \(vm.recoveryBatteryDraft)%",
@@ -220,7 +385,7 @@ public struct HodorPopoverView: View {
                     step: 1
                 )
                 .font(.caption)
-                .disabled(vm.isBusy || snap.maintenanceMode)
+                .disabled(vm.isAnyOperationBusy || snap.maintenanceMode)
 
                 HStack {
                     Button("Apply Thresholds") {
@@ -228,7 +393,7 @@ public struct HodorPopoverView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(vm.isBusy || snap.maintenanceMode)
+                    .disabled(vm.isAnyOperationBusy || snap.maintenanceMode)
 
                     Spacer()
                 }
@@ -243,6 +408,7 @@ public struct HodorPopoverView: View {
                     )
                 )
                 .font(.caption)
+                .disabled(vm.isPrivilegedOperationRunning)
 
                 if let note = vm.launchAtLoginNote {
                     Text(note)
@@ -252,25 +418,44 @@ public struct HodorPopoverView: View {
 
                 Divider()
 
-                Button(role: .destructive) {
-                    vm.showUninstallAlert = true
-                } label: {
-                    Label("Prepare Safe Uninstall", systemImage: "trash")
-                        .font(.caption)
-                }
-                .buttonStyle(.borderless)
-                .disabled(vm.isBusy || snap.recoveryRequired)
-                .confirmationDialog(
-                    "Restore SleepDisabled and prepare uninstall?",
-                    isPresented: $vm.showUninstallAlert,
-                    titleVisibility: .visible
-                ) {
-                    Button("Restore & Copy Uninstall Command", role: .destructive) {
-                        vm.prepareSafeUninstall()
+                HStack(spacing: 12) {
+                    Button {
+                        vm.repairDaemon()
+                    } label: {
+                        Label("Repair Daemon…", systemImage: "wrench.and.screwdriver")
+                            .font(.caption)
                     }
-                    Button("Cancel", role: .cancel) {}
-                } message: {
-                    Text("Hodor will restore macOS sleep immediately and copy the final root uninstall command to your clipboard.")
+                    .buttonStyle(.borderless)
+                    .disabled(
+                        vm.isAnyOperationBusy
+                            || vm.installationState == .appTranslocated
+                            || vm.installationState == .helperMissingInBundle
+                            || isIdentityUnverifiable
+                            || isDowngradeAvailable
+                    )
+
+                    Spacer()
+
+                    Button(role: .destructive) {
+                        vm.showUninstallAlert = true
+                    } label: {
+                        Label("Uninstall Daemon…", systemImage: "trash")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(vm.isAnyOperationBusy || snap.recoveryRequired)
+                    .confirmationDialog(
+                        "Uninstall Hodor Daemon?",
+                        isPresented: $vm.showUninstallAlert,
+                        titleVisibility: .visible
+                    ) {
+                        Button("Uninstall Daemon…", role: .destructive) {
+                            vm.uninstallDaemonPrivileged()
+                        }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text("Administrator authorization will be requested. Hodor will safely restore macOS sleep, unload the LaunchDaemon, remove installed files, and disable Launch at Login.")
+                    }
                 }
             }
             .padding(.top, 6)
@@ -278,20 +463,105 @@ public struct HodorPopoverView: View {
         .font(.caption.weight(.medium))
     }
 
+    private var isIdentityUnverifiable: Bool {
+        if case .identityUnverifiable = vm.installationState { return true }
+        return false
+    }
+
+    private var isDowngradeAvailable: Bool {
+        if case .downgradeAvailable = vm.installationState { return true }
+        return false
+    }
+
     private var disconnectedSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            bannerView(
-                icon: "bolt.slash.fill",
-                color: .secondary,
-                text: "Background daemon (com.hodor.daemon) is not running or not installed yet."
-            )
-            HStack {
-                Button("Reconnect") { vm.refresh() }
+            switch vm.installationState {
+            case .inspecting:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Checking background daemon status…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            case .appTranslocated, .helperMissingInBundle, .identityUnverifiable:
+                EmptyView()
+            case .notInstalled:
+                bannerView(
+                    icon: "bolt.slash.fill",
+                    color: .secondary,
+                    text: "The Hodor background daemon is not installed yet."
+                )
+                HStack(spacing: 8) {
+                    Button("Install Daemon…") {
+                        vm.installDaemon()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(vm.isAnyOperationBusy)
+
+                    Button("Copy Command") {
+                        vm.copyInstallCommand()
+                    }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                Button("Copy Install Command") { vm.copyInstallCommand() }
+                    .disabled(vm.isAnyOperationBusy)
+                }
+            case .installedNotRunning(let incomplete):
+                bannerView(
+                    icon: "exclamationmark.triangle.fill",
+                    color: .orange,
+                    text: incomplete
+                        ? "The background daemon installation is incomplete and not running."
+                        : "The background daemon is installed but not currently running."
+                )
+                HStack(spacing: 8) {
+                    Button("Repair & Start Daemon…") {
+                        vm.repairDaemon()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(vm.isAnyOperationBusy)
+
+                    Button("Reconnect") {
+                        vm.refresh()
+                    }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .disabled(vm.isAnyOperationBusy)
+                }
+            case .downgradeAvailable:
+                bannerView(
+                    icon: "bolt.slash.fill",
+                    color: .secondary,
+                    text: "Connecting to newer background daemon (com.hodor.daemon)…"
+                )
+                Button("Reconnect") {
+                    vm.refresh()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(vm.isAnyOperationBusy)
+            case .upgradeRequired, .reinstallRequired, .running:
+                bannerView(
+                    icon: "bolt.slash.fill",
+                    color: .secondary,
+                    text: "Connecting to background daemon (com.hodor.daemon)…"
+                )
+                HStack(spacing: 8) {
+                    Button("Reconnect") {
+                        vm.refresh()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(vm.isAnyOperationBusy)
+
+                    Button("Repair Daemon…") {
+                        vm.repairDaemon()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(vm.isAnyOperationBusy)
+                }
             }
         }
     }
@@ -303,6 +573,7 @@ public struct HodorPopoverView: View {
                     .font(.caption)
             }
             .buttonStyle(.borderless)
+            .disabled(vm.isPrivilegedOperationRunning)
 
             Spacer()
 
@@ -329,6 +600,7 @@ public struct HodorPopoverView: View {
     }
 
     private var statusColor: Color {
+        if vm.installationState == .appTranslocated { return .orange }
         if !vm.isConnected { return .secondary }
         if vm.hasSafetyAlert { return .orange }
         return vm.isHolding ? .green : .secondary

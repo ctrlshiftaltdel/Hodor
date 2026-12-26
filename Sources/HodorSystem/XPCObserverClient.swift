@@ -7,6 +7,7 @@ import HodorCore
 public final class XPCObserverClient: @unchecked Sendable {
     private let machServiceName: String
     private let requestTimeoutSeconds: TimeInterval
+    private let disableAutoConnectForTesting: Bool
     private let stateQueue = DispatchQueue(label: "com.hodor.xpc.observer.state")
     private var connection: NSXPCConnection?
     private var generation: UInt64 = 0
@@ -14,18 +15,36 @@ public final class XPCObserverClient: @unchecked Sendable {
     private var isCurrentlyConnected = false
     private var reconnectDelay: TimeInterval = 1.0
     private var reconnectWorkItem: DispatchWorkItem?
-    private let onStatus: @Sendable (HodorStatusSnapshot) -> Void
+    private let onStatusWithGeneration: @Sendable (HodorStatusSnapshot, UInt64) -> Void
     private let onConnectionState: @Sendable (Bool) -> Void
+
+    public convenience init(
+        machServiceName: String = HodorConstants.machServiceName,
+        requestTimeoutSeconds: TimeInterval = 10.0,
+        disableAutoConnectForTesting: Bool = false,
+        onStatus: @escaping @Sendable (HodorStatusSnapshot) -> Void,
+        onConnectionState: @escaping @Sendable (Bool) -> Void
+    ) {
+        self.init(
+            machServiceName: machServiceName,
+            requestTimeoutSeconds: requestTimeoutSeconds,
+            disableAutoConnectForTesting: disableAutoConnectForTesting,
+            onStatusWithGeneration: { snap, _ in onStatus(snap) },
+            onConnectionState: onConnectionState
+        )
+    }
 
     public init(
         machServiceName: String = HodorConstants.machServiceName,
         requestTimeoutSeconds: TimeInterval = 10.0,
-        onStatus: @escaping @Sendable (HodorStatusSnapshot) -> Void,
+        disableAutoConnectForTesting: Bool = false,
+        onStatusWithGeneration: @escaping @Sendable (HodorStatusSnapshot, UInt64) -> Void,
         onConnectionState: @escaping @Sendable (Bool) -> Void
     ) {
         self.machServiceName = machServiceName
         self.requestTimeoutSeconds = requestTimeoutSeconds
-        self.onStatus = onStatus
+        self.disableAutoConnectForTesting = disableAutoConnectForTesting
+        self.onStatusWithGeneration = onStatusWithGeneration
         self.onConnectionState = onConnectionState
     }
 
@@ -56,13 +75,51 @@ public final class XPCObserverClient: @unchecked Sendable {
 
     public func refreshStatus() {
         stateQueue.async { [weak self] in
-            guard let self, self.isStarted else { return }
+            guard let self else { return }
+            if !self.isStarted {
+                self.isStarted = true
+                self.reconnectDelay = 1.0
+                self.connectOnStateQueue()
+                return
+            }
             guard let conn = self.connection else {
                 self.reconnectDelay = 1.0
                 self.connectOnStateQueue()
                 return
             }
             self.requestStatusOnStateQueue(conn: conn, gen: self.generation)
+        }
+    }
+
+    /// Resets reconnect backoff, immediately publishes disconnection for any superseded connection,
+    /// restarts the observer if stopped, and opens a fresh XPC connection.
+    public func reconnectNow() {
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            self.isStarted = true
+            self.reconnectDelay = 1.0
+            self.reconnectWorkItem?.cancel()
+            self.reconnectWorkItem = nil
+            self.updateConnectionStateOnStateQueue(false)
+            self.connectOnStateQueue()
+        }
+    }
+
+    /// Stops reconnection attempts, invalidates any active connection, and resets state after uninstall.
+    public func disconnectAndReset() {
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            self.isStarted = false
+            self.generation &+= 1
+            self.reconnectDelay = 1.0
+            self.reconnectWorkItem?.cancel()
+            self.reconnectWorkItem = nil
+            let conn = self.connection
+            self.connection = nil
+            conn?.invalidationHandler = nil
+            conn?.interruptionHandler = nil
+            conn?.invalidate()
+            self.updateConnectionStateOnStateQueue(false)
         }
     }
 
@@ -96,6 +153,30 @@ public final class XPCObserverClient: @unchecked Sendable {
             proxy.prepareUninstall { ok, err in
                 done(ok, err)
             }
+        }
+    }
+
+    /// Returns the current monotonic connection generation (used to verify fresh post-reconnect convergence).
+    public func currentGeneration() -> UInt64 {
+        stateQueue.sync { generation }
+    }
+
+    /// Returns the authoritative live connection state and generation serialized on `stateQueue`.
+    public func currentConnectionState() -> (isConnected: Bool, generation: UInt64) {
+        stateQueue.sync { (isCurrentlyConnected, generation) }
+    }
+
+    /// Deterministic test inspection helpers (serialize on `stateQueue` so tests never race).
+    public func debugStateSnapshot() -> (isStarted: Bool, isConnected: Bool, generation: UInt64, hasConnection: Bool) {
+        stateQueue.sync {
+            (isStarted, isCurrentlyConnected, generation, connection != nil)
+        }
+    }
+
+    /// Injects a status payload for a specific generation (used by unit tests to verify stale-callback rejection).
+    public func injectStatusPayloadForTesting(_ data: Data?, generation gen: UInt64) {
+        stateQueue.sync {
+            handleStatusPayloadOnStateQueue(data, forGeneration: gen)
         }
     }
 
@@ -200,6 +281,11 @@ public final class XPCObserverClient: @unchecked Sendable {
         oldConn?.invalidationHandler = nil
         oldConn?.interruptionHandler = nil
         oldConn?.invalidate()
+        connection = nil
+
+        if disableAutoConnectForTesting {
+            return
+        }
 
         let conn = NSXPCConnection(machServiceName: machServiceName, options: .privileged)
         conn.remoteObjectInterface = HodorXPCInterface.daemonInterface()
@@ -245,7 +331,7 @@ public final class XPCObserverClient: @unchecked Sendable {
         }
         reconnectDelay = 1.0
         updateConnectionStateOnStateQueue(true)
-        onStatus(snapshot)
+        onStatusWithGeneration(snapshot, gen)
     }
 
     private func handleDisconnect(forGeneration gen: UInt64) {

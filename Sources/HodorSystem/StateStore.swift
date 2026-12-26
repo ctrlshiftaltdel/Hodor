@@ -6,6 +6,7 @@ public enum StateStoreError: Error, LocalizedError, PostCommitError {
     case insecurePath(String)
     case invalidState(String)
     case daemonLockBusy
+    case lifecycleLockBusy
     case posixFailure(operation: String, code: Int32)
     /// Indicates the primary file rename already succeeded on disk, but subsequent parent-dir fsync
     /// or backup write failed; callers should treat disk state as potentially mutated (P1-R3-05, P1-R4-05).
@@ -24,6 +25,8 @@ public enum StateStoreError: Error, LocalizedError, PostCommitError {
             return "Invalid recovery state: \(msg)"
         case .daemonLockBusy:
             return "Daemon lock is currently held by a running Hodor daemon"
+        case .lifecycleLockBusy:
+            return "Another Hodor install, uninstall, or restore operation is already in progress"
         case .posixFailure(let op, let code):
             return "POSIX \(op) failed: \(String(cString: strerror(code))) (errno=\(code))"
         case .postCommitSyncFailure(let op, let code):
@@ -32,42 +35,116 @@ public enum StateStoreError: Error, LocalizedError, PostCommitError {
     }
 }
 
+/// Holds exclusive `flock` descriptors for both the primary `/private/var/run/hodor/daemon.lock`
+/// and (during migration from legacy `d1287fb` installs) any pre-existing support-directory `daemon.lock`.
+public final class DaemonLockHandle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var primaryFD: Int32
+    private var legacyFD: Int32?
+
+    public init(primaryFD: Int32, legacyFD: Int32? = nil) {
+        self.primaryFD = primaryFD
+        self.legacyFD = legacyFD
+    }
+
+    public func release() {
+        lock.lock()
+        let lfd = legacyFD
+        let pfd = primaryFD
+        legacyFD = nil
+        primaryFD = -1
+        lock.unlock()
+
+        if let lfd, lfd >= 0 {
+            _ = flock(lfd, LOCK_UN)
+            _ = close(lfd)
+        }
+        if pfd >= 0 {
+            _ = flock(pfd, LOCK_UN)
+            _ = close(pfd)
+        }
+    }
+
+    deinit {
+        release()
+    }
+}
+
 /// Extended storage protocol injectable into `DaemonRunner` for production and fault-injection testing.
 public protocol DaemonStateStoring: StateStoring {
     func ensureDirectory() throws
     func acquireDaemonLock() throws -> Int32?
+    func acquireDaemonLockLease() throws -> DaemonLockHandle?
     func loadStateResult() -> StateLoadResult
     func savePID(_ pid: pid_t) throws
+}
+
+public extension DaemonStateStoring {
+    func acquireDaemonLockLease() throws -> DaemonLockHandle? {
+        try acquireDaemonLock().map { DaemonLockHandle(primaryFD: $0, legacyFD: nil) }
+    }
 }
 
 /// Manages durable, atomic, symlink-safe storage under `/Library/Application Support/Hodor` (P1-03, P1-08, P1-09, P1-R3-11, P2-R4-03).
 public final class StateStore: DaemonStateStoring, @unchecked Sendable {
     public let directoryURL: URL
+    public let lockDirectoryURL: URL
     public let configURL: URL
     public let stateURL: URL
     public let stateBackupURL: URL
     public let pidURL: URL
     public let lockURL: URL
+    public let legacyLockURL: URL
+    public let lifecycleLockURL: URL
 
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
-    public init(directoryPath: String = HodorConstants.defaultSupportDirectory) {
+    public init(
+        directoryPath: String = HodorConstants.defaultSupportDirectory,
+        lockDirectoryPath: String? = nil
+    ) {
         self.directoryURL = URL(fileURLWithPath: directoryPath, isDirectory: true)
+        let resolvedLockDir: String
+        if let lockDirectoryPath {
+            resolvedLockDir = lockDirectoryPath
+        } else if directoryPath == HodorConstants.defaultSupportDirectory {
+            resolvedLockDir = HodorConstants.defaultLockDirectory
+        } else {
+            resolvedLockDir = directoryPath
+        }
+        self.lockDirectoryURL = URL(fileURLWithPath: resolvedLockDir, isDirectory: true)
         self.configURL = directoryURL.appendingPathComponent("config.json")
         self.stateURL = directoryURL.appendingPathComponent("state.json")
         self.stateBackupURL = directoryURL.appendingPathComponent("state.json.bak")
         self.pidURL = directoryURL.appendingPathComponent("daemon.pid")
-        self.lockURL = directoryURL.appendingPathComponent("daemon.lock")
+        self.lockURL = lockDirectoryURL.appendingPathComponent("daemon.lock")
+        self.legacyLockURL = directoryURL.appendingPathComponent("daemon.lock")
+        self.lifecycleLockURL = lockDirectoryURL.appendingPathComponent("lifecycle.lock")
 
         self.encoder = HodorJSONCoding.makeEncoder()
         self.decoder = HodorJSONCoding.makeDecoder()
     }
 
     public func ensureDirectory() throws {
+        _ = try ensureSecureDirectory(at: directoryURL)
+    }
+
+    /// Ensures the support directory exists and returns `true` ONLY if this call atomically created it (`mkdir` succeeded).
+    @discardableResult
+    public func ensureDirectoryTrackingCreation() throws -> Bool {
+        try ensureSecureDirectory(at: directoryURL)
+    }
+
+    public func ensureLockDirectory() throws {
+        _ = try ensureSecureDirectory(at: lockDirectoryURL)
+    }
+
+    @discardableResult
+    private func ensureSecureDirectory(at targetURL: URL) throws -> Bool {
         let fm = FileManager.default
-        let path = directoryURL.path
-        let parentURL = directoryURL.deletingLastPathComponent()
+        let path = targetURL.path
+        let parentURL = targetURL.deletingLastPathComponent()
         if !fm.fileExists(atPath: parentURL.path) {
             try fm.createDirectory(at: parentURL, withIntermediateDirectories: true)
         }
@@ -107,6 +184,7 @@ public final class StateStore: DaemonStateStoring, @unchecked Sendable {
         if fchmod(dirFD, 0o755) != 0 {
             throw StateStoreError.posixFailure(operation: "fchmod(\(path))", code: errno)
         }
+        return createdFresh
     }
 
     /// Strict config loader distinguishing missing, valid, corrupt, and I/O error outcomes (P1-R4-01).
@@ -224,44 +302,170 @@ public final class StateStore: DaemonStateStoring, @unchecked Sendable {
 
     /// Acquires an exclusive non-blocking `flock` on `daemon.lock` without TOCTOU (P1-08, P1-09, P1-R3-11, P2-R4-03).
     public func acquireDaemonLock() throws -> Int32? {
-        try ensureDirectory()
+        try acquireExclusiveLockFile(at: lockURL, mode: 0o644, label: "daemon.lock")
+    }
 
-        // Try atomic exclusive creation first to distinguish fresh vs pre-existing without TOCTOU.
+    /// Acquires exclusive `daemon.lock` within a monotonic deadline, throwing `.daemonLockBusy` on timeout
+    /// and propagating invalid-file or I/O errors (never failing open).
+    public func acquireDaemonLock(timeoutSeconds: TimeInterval) throws -> Int32 {
+        let deadlineNanos = DispatchTime.now().uptimeNanoseconds &+ UInt64(max(0, timeoutSeconds) * 1_000_000_000)
+        while true {
+            if let fd = try acquireDaemonLock() {
+                return fd
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now >= deadlineNanos {
+                throw StateStoreError.daemonLockBusy
+            }
+            let remainingMicros = min(UInt64(50_000), (deadlineNanos - now) / 1_000)
+            if remainingMicros > 0 {
+                usleep(useconds_t(remainingMicros))
+            }
+        }
+    }
+
+    /// Acquires exclusive `daemon.lock` AND coordinates with any pre-existing legacy support-directory
+    /// `daemon.lock` from `d1287fb` without creating the support directory (R3-P1-01).
+    public func acquireDaemonLockLease() throws -> DaemonLockHandle? {
+        guard let primaryFD = try acquireExclusiveLockFile(at: lockURL, mode: 0o644, label: "daemon.lock") else {
+            return nil
+        }
+        guard legacyLockURL.standardizedFileURL.path != lockURL.standardizedFileURL.path else {
+            return DaemonLockHandle(primaryFD: primaryFD, legacyFD: nil)
+        }
+        let lfd = open(legacyLockURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if lfd < 0 {
+            let err = errno
+            if err == ENOENT || err == ENOTDIR {
+                return DaemonLockHandle(primaryFD: primaryFD, legacyFD: nil)
+            }
+            _ = flock(primaryFD, LOCK_UN)
+            _ = close(primaryFD)
+            if err == ELOOP {
+                throw StateStoreError.insecurePath("\(legacyLockURL.path) is a symlink")
+            }
+            throw StateStoreError.posixFailure(operation: "open(legacy daemon.lock)", code: err)
+        }
+        var st = stat()
+        guard fstat(lfd, &st) == 0 else {
+            let err = errno
+            _ = close(lfd)
+            _ = flock(primaryFD, LOCK_UN)
+            _ = close(primaryFD)
+            throw StateStoreError.posixFailure(operation: "fstat(legacy daemon.lock)", code: err)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            _ = close(lfd)
+            _ = flock(primaryFD, LOCK_UN)
+            _ = close(primaryFD)
+            throw StateStoreError.insecurePath("\(legacyLockURL.path) is not a regular file")
+        }
+        if SystemInfo.isRoot && st.st_uid != 0 {
+            _ = close(lfd)
+            _ = flock(primaryFD, LOCK_UN)
+            _ = close(primaryFD)
+            throw StateStoreError.insecurePath("Pre-existing \(legacyLockURL.path) is not owned by root (uid=\(st.st_uid))")
+        }
+        if flock(lfd, LOCK_EX | LOCK_NB) != 0 {
+            let err = errno
+            _ = close(lfd)
+            _ = flock(primaryFD, LOCK_UN)
+            _ = close(primaryFD)
+            if err == EWOULDBLOCK || err == EAGAIN {
+                return nil
+            }
+            throw StateStoreError.posixFailure(operation: "flock(legacy daemon.lock)", code: err)
+        }
+        return DaemonLockHandle(primaryFD: primaryFD, legacyFD: lfd)
+    }
+
+    public func acquireDaemonLockLease(timeoutSeconds: TimeInterval) throws -> DaemonLockHandle {
+        let deadlineNanos = DispatchTime.now().uptimeNanoseconds &+ UInt64(max(0, timeoutSeconds) * 1_000_000_000)
+        while true {
+            if let lease = try acquireDaemonLockLease() {
+                return lease
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now >= deadlineNanos {
+                throw StateStoreError.daemonLockBusy
+            }
+            let remainingMicros = min(UInt64(50_000), (deadlineNanos - now) / 1_000)
+            if remainingMicros > 0 {
+                usleep(useconds_t(remainingMicros))
+            }
+        }
+    }
+
+    /// Acquires the root-owned lifecycle lock (`lifecycle.lock`) to serialize install, uninstall, and offline restore.
+    public func acquireLifecycleLock(timeoutSeconds: TimeInterval = 5.0) throws -> Int32 {
+        let deadlineNanos = DispatchTime.now().uptimeNanoseconds &+ UInt64(max(0, timeoutSeconds) * 1_000_000_000)
+        while true {
+            if let fd = try acquireExclusiveLockFile(at: lifecycleLockURL, mode: 0o600, label: "lifecycle.lock") {
+                return fd
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            if now >= deadlineNanos {
+                throw StateStoreError.lifecycleLockBusy
+            }
+            let remainingMicros = min(UInt64(50_000), (deadlineNanos - now) / 1_000)
+            if remainingMicros > 0 {
+                usleep(useconds_t(remainingMicros))
+            }
+        }
+    }
+
+    public func withExclusiveLifecycleLock<T>(timeoutSeconds: TimeInterval = 5.0, _ body: () throws -> T) throws -> T {
+        let fd = try acquireLifecycleLock(timeoutSeconds: timeoutSeconds)
+        defer {
+            _ = flock(fd, LOCK_UN)
+            _ = close(fd)
+        }
+        return try body()
+    }
+
+    private func acquireExclusiveLockFile(at url: URL, mode: mode_t, label: String) throws -> Int32? {
+        try ensureLockDirectory()
+
         var createdFresh = false
-        var fd = open(lockURL.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK, 0o644)
+        var fd = open(url.path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, mode)
         if fd >= 0 {
             createdFresh = true
         } else if errno == EEXIST {
-            fd = open(lockURL.path, O_RDWR | O_NOFOLLOW | O_NONBLOCK)
+            fd = open(url.path, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard fd >= 0 else {
                 if errno == ELOOP {
-                    throw StateStoreError.insecurePath("\(lockURL.path) is a symlink")
+                    throw StateStoreError.insecurePath("\(url.path) is a symlink")
                 }
-                throw StateStoreError.posixFailure(operation: "open(daemon.lock)", code: errno)
+                throw StateStoreError.posixFailure(operation: "open(\(label))", code: errno)
             }
         } else {
-            throw StateStoreError.posixFailure(operation: "open(daemon.lock)", code: errno)
+            throw StateStoreError.posixFailure(operation: "open(\(label))", code: errno)
         }
 
         var st = stat()
         guard fstat(fd, &st) == 0 else {
             let err = errno
             _ = close(fd)
-            throw StateStoreError.posixFailure(operation: "fstat(daemon.lock)", code: err)
+            throw StateStoreError.posixFailure(operation: "fstat(\(label))", code: err)
         }
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             _ = close(fd)
-            throw StateStoreError.insecurePath("\(lockURL.path) is not a regular file")
+            throw StateStoreError.insecurePath("\(url.path) is not a regular file")
         }
         if SystemInfo.isRoot {
             if !createdFresh && st.st_uid != 0 {
                 _ = close(fd)
-                throw StateStoreError.insecurePath("Pre-existing \(lockURL.path) is not owned by root (uid=\(st.st_uid))")
+                throw StateStoreError.insecurePath("Pre-existing \(url.path) is not owned by root (uid=\(st.st_uid))")
             }
             if createdFresh && fchown(fd, 0, 0) != 0 {
                 let err = errno
                 _ = close(fd)
-                throw StateStoreError.posixFailure(operation: "fchown(daemon.lock)", code: err)
+                throw StateStoreError.posixFailure(operation: "fchown(\(label))", code: err)
+            }
+            if fchmod(fd, mode) != 0 {
+                let err = errno
+                _ = close(fd)
+                throw StateStoreError.posixFailure(operation: "fchmod(\(label))", code: err)
             }
         }
         if flock(fd, LOCK_EX | LOCK_NB) != 0 {
@@ -270,24 +474,35 @@ public final class StateStore: DaemonStateStoring, @unchecked Sendable {
             if err == EWOULDBLOCK || err == EAGAIN {
                 return nil
             }
-            throw StateStoreError.posixFailure(operation: "flock(daemon.lock)", code: err)
+            throw StateStoreError.posixFailure(operation: "flock(\(label))", code: err)
         }
         return fd
     }
 
     public func withExclusiveOfflineLock<T>(_ body: () throws -> T) throws -> T {
-        guard let fd = try acquireDaemonLock() else {
+        guard let lease = try acquireDaemonLockLease() else {
             throw StateStoreError.daemonLockBusy
         }
         defer {
-            _ = flock(fd, LOCK_UN)
-            _ = close(fd)
+            lease.release()
         }
         return try body()
     }
 
+    /// Non-mutating read-only status probe (for `hodor status` fallback display only; never used for lifecycle gating).
     public func isDaemonLockHeld() -> Bool {
-        let fd = open(lockURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        if isLockFileHeld(at: lockURL) {
+            return true
+        }
+        if legacyLockURL.standardizedFileURL.path != lockURL.standardizedFileURL.path,
+           isLockFileHeld(at: legacyLockURL) {
+            return true
+        }
+        return false
+    }
+
+    private func isLockFileHeld(at url: URL) -> Bool {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { return false }
         defer { _ = close(fd) }
         var st = stat()

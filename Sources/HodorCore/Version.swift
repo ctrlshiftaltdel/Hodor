@@ -1,8 +1,8 @@
 import Foundation
 
 public enum HodorVersion {
-    public static let marketingVersion = "1.0.0"
-    public static let buildNumber = "1"
+    public static let marketingVersion = "1.0.1"
+    public static let buildNumber = "2"
 
     /// Compares two (marketingVersion, buildNumber) pairs numerically.
     /// Returns `.orderedAscending` if lhs < rhs, `.orderedDescending` if lhs > rhs, `.orderedSame` if equal.

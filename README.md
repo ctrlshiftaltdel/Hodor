@@ -27,7 +27,7 @@ Hodor lets your MacBook stay awake when the lid is closed — even without an ex
 
 ## Quick Install (Release ZIP)
 
-1. Download `Hodor-1.0.2-arm64.zip` from [Releases](https://github.com/ctrlshiftaltdel/Hodor/releases) and unzip it — the archive contains only `Hodor.app`.
+1. Download `Hodor-1.0.3-arm64.zip` from [Releases](https://github.com/ctrlshiftaltdel/Hodor/releases) and unzip it — the archive contains only `Hodor.app`.
 2. Move `Hodor.app` into `/Applications/` (required so macOS App Translocation does not sandbox the app in a temporary folder).
 3. **First launch (Gatekeeper for ad-hoc signed builds)**:
    - **Option A — Graphical (macOS 14 Sonoma)**: Right-click `/Applications/Hodor.app` → **Open** → click **Open** in the dialog.
@@ -82,7 +82,7 @@ Build and ad-hoc sign both the CLI/daemon binary and `Hodor.app`:
 ./Support/build-app.sh
 ```
 
-Build and verify a clean Release ZIP (`dist/Hodor-1.0.2-arm64.zip`, containing only `Hodor.app` with zero `.DS_Store` / `__MACOSX` metadata):
+Build and verify a clean Release ZIP (`dist/Hodor-1.0.3-arm64.zip`, containing only `Hodor.app` with zero `.DS_Store` / `__MACOSX` metadata):
 
 ```bash
 ./Support/release.sh

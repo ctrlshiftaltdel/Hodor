@@ -1,3 +1,4 @@
+import AppKit
 import HodorCore
 import SwiftUI
 
@@ -113,6 +114,8 @@ public struct HodorPopoverView: View {
         }
         .padding(14)
         .frame(width: 320)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(PopoverWindowSizeFitter())
         .onAppear { vm.popoverOpened() }
         .onDisappear { vm.popoverClosed() }
         .confirmationDialog(
@@ -445,6 +448,7 @@ public struct HodorPopoverView: View {
                         Text(note)
                             .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     Divider()
@@ -648,5 +652,59 @@ public struct HodorPopoverView: View {
             return String(format: "%d:%02d:%02d", h, m, s)
         }
         return String(format: "%02d:%02d", m, s)
+    }
+}
+
+/// Keeps the `MenuBarExtra(.window)` panel tightly sized to the SwiftUI content when
+/// collapsible sections or banners expand and collapse (preventing leftover blank margins).
+private struct PopoverWindowSizeFitter: NSViewRepresentable {
+    func makeNSView(context: Context) -> SizeTrackingHostView {
+        SizeTrackingHostView()
+    }
+
+    func updateNSView(_ nsView: SizeTrackingHostView, context: Context) {
+        nsView.scheduleWindowFit()
+    }
+}
+
+private final class SizeTrackingHostView: NSView {
+    private var lastAppliedSize: NSSize = .zero
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        scheduleWindowFit()
+    }
+
+    override func layout() {
+        super.layout()
+        scheduleWindowFit()
+    }
+
+    func scheduleWindowFit() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window else { return }
+            let targetSize = NSSize(
+                width: ceil(self.bounds.width),
+                height: ceil(self.bounds.height)
+            )
+            guard targetSize.width > 0, targetSize.height > 0 else { return }
+            let currentContentSize = window.contentLayoutRect.size
+            if abs(currentContentSize.width - targetSize.width) <= 1.0,
+               abs(currentContentSize.height - targetSize.height) <= 1.0 {
+                self.lastAppliedSize = targetSize
+                return
+            }
+            if abs(self.lastAppliedSize.width - targetSize.width) <= 0.5,
+               abs(self.lastAppliedSize.height - targetSize.height) <= 0.5,
+               abs(currentContentSize.height - targetSize.height) <= 2.0 {
+                return
+            }
+            self.lastAppliedSize = targetSize
+            let oldFrame = window.frame
+            var newFrame = window.frameRect(forContentRect: NSRect(origin: .zero, size: targetSize))
+            newFrame.origin.x = oldFrame.origin.x
+            newFrame.origin.y = oldFrame.maxY - newFrame.height
+            window.setFrame(newFrame, display: true, animate: false)
+        }
     }
 }

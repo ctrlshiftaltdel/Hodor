@@ -18,5 +18,6 @@ struct HodorMenuBarApp: App {
                 .accessibilityLabel(viewModel.statusTitle)
         }
         .menuBarExtraStyle(.window)
+        .windowResizability(.contentSize)
     }
 }

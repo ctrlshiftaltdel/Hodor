@@ -161,6 +161,16 @@ public final class HodorViewModel {
             || snap.lastError != nil
     }
 
+    public var menuBarIconState: MenuBarDoorIconState {
+        if !isConnected {
+            return .disconnected
+        }
+        if hasSafetyAlert {
+            return .alert
+        }
+        return isHolding ? .active : .disabled
+    }
+
     public var menuBarSymbolName: String {
         if !isConnected {
             return "bolt.slash"

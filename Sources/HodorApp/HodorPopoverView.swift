@@ -146,8 +146,11 @@ public struct HodorPopoverView: View {
 
     private var headerSection: some View {
         HStack(spacing: 10) {
-            Image(systemName: vm.menuBarSymbolName)
-                .font(.title2)
+            Image(nsImage: MenuBarDoorIcon.image(for: vm.menuBarIconState))
+                .renderingMode(.template)
+                .resizable()
+                .interpolation(.high)
+                .scaledToFit()
                 .foregroundStyle(statusColor)
                 .frame(width: 28, height: 28)
 

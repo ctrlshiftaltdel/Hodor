@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import ServiceManagement
 import Testing
@@ -230,5 +231,36 @@ struct HodorViewModelTests {
 
         vm.applyBatteryThresholds()
         #expect(vm.isBusy == false)
+    }
+
+    @Test("MenuBarDoorIcon: maps all connection/hold/alert states to template 20x20 pt icons")
+    func testMenuBarDoorIconStates() {
+        let vm = HodorViewModel(startObserver: false)
+
+        // Disconnected
+        vm.applyStateForTesting(isConnected: false, snapshot: nil)
+        #expect(vm.menuBarIconState == .disconnected)
+
+        // Standby (disabled -> closed door)
+        let standby = Self.makeSnapshot(desiredEnabled: false, ownedByHodor: false, sleepDisabledActual: false)
+        vm.applyStateForTesting(isConnected: true, snapshot: standby)
+        #expect(vm.menuBarIconState == .disabled)
+
+        // Active (holding -> ajar door)
+        let holding = Self.makeSnapshot(desiredEnabled: true, ownedByHodor: true, sleepDisabledActual: true)
+        vm.applyStateForTesting(isConnected: true, snapshot: holding)
+        #expect(vm.menuBarIconState == .active)
+
+        // Safety alert
+        let alertSnap = Self.makeSnapshot(desiredEnabled: true, ownedByHodor: false, sleepDisabledActual: false, lowBatteryLatched: true)
+        vm.applyStateForTesting(isConnected: true, snapshot: alertSnap)
+        #expect(vm.menuBarIconState == .alert)
+
+        // All rendered template images share exact 20x20 pt logical size and isTemplate = true
+        for state in MenuBarDoorIconState.allCases {
+            let img = MenuBarDoorIcon.image(for: state)
+            #expect(img.isTemplate == true)
+            #expect(img.size == NSSize(width: 20, height: 20))
+        }
     }
 }

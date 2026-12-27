@@ -14,7 +14,7 @@ struct HodorMenuBarApp: App {
         MenuBarExtra {
             HodorPopoverView(vm: viewModel)
         } label: {
-            Image(systemName: viewModel.menuBarSymbolName)
+            Image(nsImage: MenuBarDoorIcon.image(for: viewModel.menuBarIconState))
                 .accessibilityLabel(viewModel.statusTitle)
         }
         .menuBarExtraStyle(.window)

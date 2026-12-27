@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/AppIcon.png" width="128" height="128" alt="Hodor App Icon" />
+</p>
+
 # Hodor
 
 [English](README.md) | 简体中文
@@ -27,7 +31,7 @@ Hodor 可以让你的 MacBook 在**不外接显示器**的情况下合盖保持�
 
 ## 快速安装（Release ZIP）
 
-1. 前往 [Releases](https://github.com/ctrlshiftaltdel/Hodor/releases) 下载 `Hodor-1.0.3-arm64.zip` 并解压——压缩包内仅包含纯净的 `Hodor.app`。
+1. 前往 [Releases](https://github.com/ctrlshiftaltdel/Hodor/releases) 下载 `Hodor-1.0.4-arm64.zip` 并解压——压缩包内仅包含纯净的 `Hodor.app`。
 2. 将 `Hodor.app` 拖入 `/Applications/`（必须移入应用程序目录，否则 macOS App Translocation 会将其隔离在临时路径并禁止安装守护进程）。
 3. **首次打开（ad-hoc 签名应用 Gatekeeper 放行）**：
    - **方式 A — 图形界面（macOS 14 Sonoma）**：右键点击 `/Applications/Hodor.app` → **打开** → 在弹窗中再次点击 **打开**。
@@ -65,6 +69,7 @@ Hodor/
 │  ├─ build-app.sh     # Release 编译、版本校验与 CLI/Daemon + Hodor.app ad-hoc 签名
 │  └─ release.sh       # 纯净 Release ZIP 打包与双引擎/签名校验门禁
 └─ docs/
+   ├─ AppIcon.png      # iOS 27 风格高清应用图标预览
    └─ DESIGN.md        # 技术设计与分阶段架构说明
 ```
 
@@ -82,7 +87,7 @@ swift test --disable-sandbox --cache-path .build/cache --config-path .build/conf
 ./Support/build-app.sh
 ```
 
-打包并校验纯净 Release ZIP（`dist/Hodor-1.0.3-arm64.zip`，仅含 `Hodor.app`，零 `.DS_Store` / `__MACOSX` 残留）：
+打包并校验纯净 Release ZIP（`dist/Hodor-1.0.4-arm64.zip`，仅含 `Hodor.app`，零 `.DS_Store` / `__MACOSX` 残留）：
 
 ```bash
 ./Support/release.sh

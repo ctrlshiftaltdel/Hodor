@@ -527,4 +527,190 @@ struct ReconcilerTests {
         #expect(DurationParser.validateOptional(Double.infinity) == nil)
         #expect(DurationParser.format(Double.nan) == "0s")
     }
+
+    // MARK: - v1.0.5 P0/P1 Regression Tests
+
+    @Test("v1.0.5 P0-04: Reboot recovery restores SleepDisabled=0 even when state persistence fails with ENOSPC")
+    func testRebootRecoveryBypassesPersistentWriteFailure() {
+        let cfg = HodorConfig(enabled: true, sessionBootID: boot1)
+        let owned = PersistedState(
+            ownedByHodor: true,
+            originalDisableSleep: false,
+            bootID: boot1,
+            durableOwnershipEstablished: true
+        )
+
+        let res = Reconciler.reconcile(
+            state: owned,
+            inputs: ReconcileInputs(
+                config: cfg,
+                lid: .open,
+                lidChanged: false,
+                power: PowerSnapshot(onAC: true, percent: 85),
+                display: .noExternal,
+                sleepDisabledActual: true,
+                currentBootID: boot2
+            )
+        )
+        #expect(res.isRebootRecovery == true)
+        #expect(res.actions.contains(.setSleepDisabled(false)))
+
+        let store = MockStore(config: cfg)
+        store.failStateSaveOnCall = 1
+        let power = MockPower()
+        power.sleepDisabled = true
+
+        let out = ReconcileExecutor.execute(currentState: owned, result: res, store: store, power: power)
+        // Must still restore SleepDisabled=0 despite pre-commit state write failure!
+        #expect(power.sleepDisabled == false)
+        #expect(power.setCalls == [false])
+        #expect(out.needsRetry == true)
+    }
+
+    @Test("v1.0.5 P1-02: PostCommitError on initial ownership persist forces persistState before setSleepDisabled(true) on round 2")
+    func testPostCommitErrorOwnershipSyncPendingReconcilesSafely() {
+        struct MockPostCommitError: PostCommitError {
+            var isPostCommitFailure: Bool { true }
+        }
+        final class PostCommitStore: StateStoring, @unchecked Sendable {
+            var config: HodorConfig
+            var savedStates: [PersistedState] = []
+            var throwPostCommitOnce = true
+
+            init(config: HodorConfig) { self.config = config }
+            func loadConfig() -> HodorConfig { config }
+            func saveConfig(_ config: HodorConfig) throws { self.config = config }
+            func saveState(_ state: PersistedState) throws {
+                savedStates.append(state)
+                if throwPostCommitOnce {
+                    throwPostCommitOnce = false
+                    throw MockPostCommitError()
+                }
+            }
+        }
+
+        let cfg = HodorConfig(enabled: true, sessionBootID: boot1)
+        let store = PostCommitStore(config: cfg)
+        let power = MockPower()
+        power.sleepDisabled = false
+
+        // Round 1: saveState commits primary then throws PostCommitError -> must NOT call pmset yet, must set ownershipSyncPending=true.
+        let res1 = Reconciler.reconcile(
+            state: PersistedState(),
+            inputs: ReconcileInputs(
+                config: cfg,
+                lid: .open,
+                lidChanged: false,
+                power: PowerSnapshot(onAC: true, percent: 90),
+                display: .noExternal,
+                sleepDisabledActual: false,
+                currentBootID: boot1
+            )
+        )
+        let out1 = ReconcileExecutor.execute(currentState: PersistedState(), result: res1, store: store, power: power)
+        #expect(out1.succeeded == false)
+        #expect(out1.needsRetry == true)
+        #expect(out1.finalState.ownedByHodor == true)
+        #expect(out1.finalState.ownershipSyncPending == true)
+        #expect(power.setCalls.isEmpty)
+
+        // Round 2: Reconciler must emit .persistState BEFORE .setSleepDisabled(true) to repair backup/fsync first.
+        let res2 = Reconciler.reconcile(
+            state: out1.finalState,
+            inputs: ReconcileInputs(
+                config: cfg,
+                lid: .open,
+                lidChanged: false,
+                power: PowerSnapshot(onAC: true, percent: 90),
+                display: .noExternal,
+                sleepDisabledActual: false,
+                currentBootID: boot1
+            )
+        )
+        let persistIdx = res2.actions.firstIndex { if case .persistState = $0 { return true }; return false }
+        let setIdx = res2.actions.firstIndex { if case .setSleepDisabled(true) = $0 { return true }; return false }
+        #expect(persistIdx != nil && setIdx != nil && persistIdx! < setIdx!)
+
+        let out2 = ReconcileExecutor.execute(currentState: out1.finalState, result: res2, store: store, power: power)
+        #expect(out2.succeeded == true)
+        #expect(out2.finalState.ownershipSyncPending == false)
+        #expect(power.sleepDisabled == true)
+    }
+
+    @Test("v1.0.5 P1-03: Unavailable SleepDisabled readback schedules retry via readbackUnavailable")
+    func testSleepDisabledReadbackUnavailableTriggersRetry() {
+        let cfg = HodorConfig(enabled: true, sessionBootID: boot1)
+        let res = Reconciler.reconcile(
+            state: PersistedState(),
+            inputs: ReconcileInputs(
+                config: cfg,
+                lid: .open,
+                lidChanged: false,
+                power: PowerSnapshot(onAC: true, percent: 90),
+                display: .noExternal,
+                sleepDisabledActual: nil,
+                currentBootID: boot1
+            )
+        )
+        #expect(res.readbackUnavailable == true)
+        #expect(!res.actions.contains(.setSleepDisabled(true)))
+
+        let store = MockStore(config: cfg)
+        let power = MockPower()
+        power.sleepDisabled = nil
+        let out = ReconcileExecutor.execute(currentState: PersistedState(), result: res, store: store, power: power)
+        #expect(out.needsRetry == true)
+
+        // Compound failure: readbackUnavailable + pre-commit state write failure must STILL request retry!
+        let failingStore = MockStore(config: cfg)
+        failingStore.failStateSaveOnCall = 1
+        let outCompound = ReconcileExecutor.execute(currentState: PersistedState(), result: res, store: failingStore, power: power)
+        #expect(outCompound.succeeded == false)
+        #expect(outCompound.needsRetry == true)
+    }
+
+    @Test("v1.0.5 P1-04: Display sleep live revalidation suppresses displaySleepNow when lid reopened or external display attached")
+    func testDisplaySleepLiveRevalidation() {
+        let cfg = HodorConfig(enabled: true, sessionBootID: boot1)
+        let owned = PersistedState(ownedByHodor: true, originalDisableSleep: false, bootID: boot1)
+
+        let res = Reconciler.reconcile(
+            state: owned,
+            inputs: ReconcileInputs(
+                config: cfg,
+                lid: .closed,
+                lidChanged: true,
+                power: PowerSnapshot(onAC: true, percent: 90),
+                display: .noExternal,
+                sleepDisabledActual: true,
+                currentBootID: boot1
+            )
+        )
+        #expect(res.actions.contains(.displaySleepNow))
+
+        let store = MockStore(config: cfg)
+        let powerSuppressed = MockPower()
+        powerSuppressed.sleepDisabled = true
+        let outSuppressed = ReconcileExecutor.execute(
+            currentState: owned,
+            result: res,
+            store: store,
+            power: powerSuppressed,
+            canExecuteDisplaySleep: { false }
+        )
+        #expect(outSuppressed.succeeded == true)
+        #expect(powerSuppressed.displaySleepCalls == 0)
+
+        let powerAllowed = MockPower()
+        powerAllowed.sleepDisabled = true
+        let outAllowed = ReconcileExecutor.execute(
+            currentState: owned,
+            result: res,
+            store: store,
+            power: powerAllowed,
+            canExecuteDisplaySleep: { true }
+        )
+        #expect(outAllowed.succeeded == true)
+        #expect(powerAllowed.displaySleepCalls == 1)
+    }
 }

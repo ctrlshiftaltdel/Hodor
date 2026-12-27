@@ -51,5 +51,10 @@ let package = Package(
             dependencies: ["HodorCore", "HodorSystem"],
             path: "Tests/HodorSystemTests"
         ),
+        .testTarget(
+            name: "HodorAppTests",
+            dependencies: ["HodorCore", "HodorSystem", "HodorApp"],
+            path: "Tests/HodorAppTests"
+        ),
     ]
 )

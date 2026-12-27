@@ -190,9 +190,10 @@ echo "==> Verifying extraction with ditto -x -k..."
 ditto -x -k "$TEMP_ZIP" "$VERIFY_DITTO"
 verify_extracted_tree "ditto" "$VERIFY_DITTO"
 
-# All verification gates passed — stage on the destination filesystem and rename atomically (P2-09).
+# All verification gates passed — stage on the destination filesystem and rename atomically (P2-09, P2-02).
 PUBLISH_TMP="$(mktemp "$OUTPUT_DIR/.Hodor-${VERSION}-${ARCH}.zip.XXXXXX")"
 cp -f "$TEMP_ZIP" "$PUBLISH_TMP"
+chmod 644 "$PUBLISH_TMP"
 mv -f "$PUBLISH_TMP" "$ZIP_PATH"
 PUBLISH_TMP=""
 

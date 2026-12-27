@@ -39,7 +39,7 @@ private struct PendingConvergenceState {
 private enum PendingTimeoutOperation {
     case install(expectedSHA: String, previousPID: Int32?, minObserverGeneration: UInt64, successMessage: String)
     case uninstall
-    case restore
+    case restore(expectedTarget: Bool?, minSnapshotSequence: UInt64, minObserverGeneration: UInt64)
 }
 
 @MainActor
@@ -70,6 +70,10 @@ public final class HodorViewModel {
     private var installationCheckTask: Task<Void, Never>?
     private var timeoutReconciliationTask: Task<Void, Never>?
     private var cachedBundledHelperHash: CachedBundledHelperHash?
+    private var cachedInstalledBinaryHash: CachedBundledHelperHash?
+    private var isCheckingInstallation: Bool = false
+    private var needsInstallationRecheck: Bool = false
+    private var activeRequestID: UInt64 = 0
     private var snapshotSequence: UInt64 = 0
     private var latestSnapshotGeneration: UInt64 = 0
     private var lastKnownInstalledVersion: String?
@@ -77,11 +81,13 @@ public final class HodorViewModel {
     private var pendingConvergence: PendingConvergenceState?
     private var pendingTimeoutOperation: PendingTimeoutOperation?
 
-    public init() {
+    public init(startObserver: Bool = true) {
         // Synchronously determine translocation before any user action can consume the bundle path (P2-08).
         self.installationState = DaemonInstallationInspector.isAppTranslocated()
             ? .appTranslocated
             : .inspecting
+
+        guard startObserver else { return }
 
         refreshLaunchAtLoginState()
         refreshInstallationState()
@@ -97,6 +103,11 @@ public final class HodorViewModel {
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
                         guard let self else { return }
+                        // P1-12: Discard stale connection-state notifications superseded by a newer transition.
+                        guard let liveConnected = self.observer?.currentConnectionState().isConnected,
+                              liveConnected == connected else {
+                            return
+                        }
                         self.isConnected = connected
                         if !connected {
                             // Clear stale snapshot on disconnect so popover never shows stale hold countdowns (P2-R3-04).
@@ -191,7 +202,7 @@ public final class HodorViewModel {
         if snap.pendingEmergencySleep { return "Applying Emergency Sleep..." }
         if snap.thermalLatched { return "Thermal Protection Active" }
         if snap.lowBatteryLatched { return "Low-Battery Protection Active" }
-        if isHolding { return "Holding the Door" }
+        if isHolding { return "Keep the MacBook Awake" }
         if snap.desiredEnabled { return "Hold Pending / Unverified" }
         if snap.sleepDisabledActual == nil { return "Sleep State Unverified" }
         if snap.sleepDisabledActual == true { return "External SleepDisabled=1" }
@@ -199,13 +210,57 @@ public final class HodorViewModel {
     }
 
     public var primaryButtonTitle: String {
-        if isHolding {
-            return "Release Door (Allow Sleep)"
+        if isHolding || isSuspendedBySafety || snapshot?.desiredEnabled == true {
+            return "Allow Sleep"
         }
-        if isSuspendedBySafety || snapshot?.desiredEnabled == true {
-            return "Cancel Hold Session"
+        return "Keep Awake"
+    }
+
+    /// Evaluates whether a duration preset button should be prominently highlighted (UI-02).
+    public func isPresetActive(_ preset: HoldPreset, snap: HodorStatusSnapshot) -> Bool {
+        Self.isPresetActive(preset, snap: snap, selectedPreset: selectedPreset)
+    }
+
+    public nonisolated static func isPresetActive(
+        _ preset: HoldPreset,
+        snap: HodorStatusSnapshot,
+        selectedPreset: HoldPreset
+    ) -> Bool {
+        guard snap.desiredEnabled else { return false }
+        switch preset {
+        case .untilUnplug:
+            return snap.untilUnplug
+        case .indefinite:
+            return !snap.untilUnplug && snap.deadline == nil
+        case .thirtyMinutes, .oneHour, .twoHours:
+            return snap.deadline != nil && selectedPreset == preset
         }
-        return "Hold the Door"
+    }
+
+    /// Evaluates whether a snapshot strictly satisfies `.restore` timeout convergence (P1-13).
+    public nonisolated static func doesRestoreTimeoutSnapshotConverge(
+        snap: HodorStatusSnapshot,
+        expectedTarget: Bool?,
+        snapshotSequence: UInt64,
+        minSnapshotSequence: UInt64,
+        snapshotGeneration: UInt64,
+        minObserverGeneration: UInt64
+    ) -> Bool {
+        guard snapshotSequence > minSnapshotSequence,
+              snapshotGeneration >= minObserverGeneration,
+              !snap.desiredEnabled,
+              !snap.ownedByHodor,
+              !snap.recoveryRequired,
+              !snap.pendingRestore,
+              !snap.pendingConfigReset,
+              !snap.pendingEmergencySleep,
+              let actual = snap.sleepDisabledActual else {
+            return false
+        }
+        if let expectedTarget {
+            return actual == expectedTarget
+        }
+        return true
     }
 
     public func popoverOpened() {
@@ -251,17 +306,22 @@ public final class HodorViewModel {
     }
 
     public func setEnabled(_ enabled: Bool, preset: HoldPreset) {
+        // P1-13: Guard against concurrent operations and nil observer to prevent stuck `isBusy`.
+        guard !isAnyOperationBusy, let observer else { return }
+        activeRequestID &+= 1
+        let requestID = activeRequestID
+
         isBusy = true
         errorBanner = nil
         warningBanner = nil
         statusBanner = nil
-        observer?.setEnabled(
+        observer.setEnabled(
             enabled,
             durationSeconds: enabled ? preset.durationSeconds : 0,
             untilUnplug: enabled ? preset.untilUnplug : false
         ) { [weak self] ok, errMsg in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.activeRequestID == requestID else { return }
                 self.isBusy = false
                 if !ok {
                     self.errorBanner = errMsg ?? "Operation failed"
@@ -283,6 +343,11 @@ public final class HodorViewModel {
     }
 
     public func applyBatteryThresholds() {
+        // P1-13: Guard against concurrent operations and nil observer to prevent stuck `isBusy`.
+        guard !isAnyOperationBusy, let observer else { return }
+        activeRequestID &+= 1
+        let requestID = activeRequestID
+
         let clampedLow = max(5, min(50, lowBatteryDraft))
         let clampedRecovery = max(clampedLow + 3, min(80, recoveryBatteryDraft))
         lowBatteryDraft = clampedLow
@@ -293,9 +358,9 @@ public final class HodorViewModel {
         errorBanner = nil
         warningBanner = nil
         statusBanner = nil
-        observer?.setBatteryThresholds(low: clampedLow, recovery: clampedRecovery) { [weak self] ok, errMsg in
+        observer.setBatteryThresholds(low: clampedLow, recovery: clampedRecovery) { [weak self] ok, errMsg in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.activeRequestID == requestID else { return }
                 self.isBusy = false
                 if ok {
                     if self.draftRevision == submittedRevision {
@@ -376,11 +441,11 @@ public final class HodorViewModel {
 
     public func restoreAndResetPrivileged() {
         guard !isPrivilegedOperationRunning else { return }
-        guard let (helperURL, expectedSHA) = resolveVerifiedHelperForMaintenance() else {
-            errorBanner = "Unable to locate a signature-verified Hodor helper binary."
-            return
-        }
 
+        let expectedRestoreTarget = snapshot?.originalDisableSleep
+        let preRestoreSeq = snapshotSequence
+
+        // P1-11: Set busy guard first and move blocking code-signature verification off @MainActor.
         privilegedOperationTitle = "Restoring Sleep Policy…"
         errorBanner = nil
         warningBanner = nil
@@ -393,6 +458,16 @@ public final class HodorViewModel {
                 self.privilegedOperationTitle = nil
                 self.privilegedTask = nil
             }
+
+            let resolved = await Task.detached(priority: .userInitiated) {
+                Self.resolveVerifiedHelperForMaintenance()
+            }.value
+
+            guard let (helperURL, expectedSHA) = resolved else {
+                self.errorBanner = "Unable to locate a signature-verified Hodor helper binary."
+                return
+            }
+
             let outcome = await Task.detached(priority: .userInitiated) {
                 PrivilegedHelperRunner.run(
                     helperURL: helperURL,
@@ -411,7 +486,16 @@ public final class HodorViewModel {
             case .authorizationDenied:
                 self.errorBanner = "Administrator authorization was denied."
             case .timedOut:
-                self.handleIndeterminateTimeout(action: "Restore", pendingOp: .restore)
+                // P1-13: Require a post-reconnect fresh-generation snapshot matching full restore criteria.
+                let minGen = (self.observer?.currentGeneration() ?? 0) &+ 1
+                self.handleIndeterminateTimeout(
+                    action: "Restore",
+                    pendingOp: .restore(
+                        expectedTarget: expectedRestoreTarget,
+                        minSnapshotSequence: max(preRestoreSeq, self.snapshotSequence),
+                        minObserverGeneration: minGen
+                    )
+                )
             case .failed(_, let message):
                 self.errorBanner = message
             }
@@ -423,11 +507,8 @@ public final class HodorViewModel {
     /// Retains the busy operation guard through observer reset and Login Item unregistration (P2-06).
     public func uninstallDaemonPrivileged() {
         guard !isPrivilegedOperationRunning else { return }
-        guard let (helperURL, expectedSHA) = resolveVerifiedHelperForMaintenance() else {
-            errorBanner = "Unable to locate a signature-verified Hodor helper binary."
-            return
-        }
 
+        // P1-11: Set busy guard first and move blocking code-signature verification off @MainActor.
         privilegedOperationTitle = "Uninstalling Daemon…"
         errorBanner = nil
         warningBanner = nil
@@ -439,6 +520,15 @@ public final class HodorViewModel {
             defer {
                 self.privilegedOperationTitle = nil
                 self.privilegedTask = nil
+            }
+
+            let resolved = await Task.detached(priority: .userInitiated) {
+                Self.resolveVerifiedHelperForMaintenance()
+            }.value
+
+            guard let (helperURL, expectedSHA) = resolved else {
+                self.errorBanner = "Unable to locate a signature-verified Hodor helper binary."
+                return
             }
 
             let outcome = await Task.detached(priority: .userInitiated) {
@@ -612,13 +702,17 @@ public final class HodorViewModel {
                 }
                 switch pending {
                 case .install, .restore:
-                    if !self.isConnected {
-                        self.observer?.refreshStatus()
-                    }
+                    self.observer?.refreshStatus()
                 case .uninstall:
                     break
                 }
                 self.refreshInstallationState()
+            }
+            guard !Task.isCancelled, let self else { return }
+            // P1-13: Clear finished task handle and surface terminal unconfirmed timeout warning.
+            self.timeoutReconciliationTask = nil
+            if self.pendingTimeoutOperation != nil {
+                self.warningBanner = "Timed-out operation could not be confirmed automatically. Click Refresh to check current daemon status."
             }
         }
     }
@@ -662,7 +756,7 @@ public final class HodorViewModel {
     }
 
     /// Resolves a cryptographically verified bundled helper ONLY (strict bundle signature + sealed SHA-256).
-    private func resolveVerifiedBundledHelper() -> (URL, String)? {
+    private nonisolated static func resolveVerifiedBundledHelper() -> (URL, String)? {
         let bundled = DaemonInstallationInspector.bundledHelperURL()
         guard !DaemonInstallationInspector.isAppTranslocated(),
               (try? PrivilegedHelperRunner.validateHelperPath(bundled.path)) != nil else {
@@ -678,7 +772,7 @@ public final class HodorViewModel {
 
     /// Resolves a cryptographically verified helper for maintenance (`restore`/`uninstall`).
     /// Never trusts an unsigned/unsealed bundled helper or a non-root/writable installed helper (P0-01).
-    private func resolveVerifiedHelperForMaintenance() -> (URL, String)? {
+    private nonisolated static func resolveVerifiedHelperForMaintenance() -> (URL, String)? {
         if let bundled = resolveVerifiedBundledHelper() {
             return bundled
         }
@@ -689,26 +783,44 @@ public final class HodorViewModel {
     }
 
     /// Copies a self-verifying, root-staged install command that enforces the exact same SHA-256
-    /// staging trust boundary as in-app privileged execution (P0-01, P2-08).
+    /// staging trust boundary as in-app privileged execution (P0-01, P1-11, P2-08).
     public func copyInstallCommand() {
+        guard !isAnyOperationBusy else { return }
         if DaemonInstallationInspector.isAppTranslocated() {
             installationState = .appTranslocated
             errorBanner = "Move Hodor.app to /Applications before copying or running the install command."
             return
         }
-        guard let (verifiedURL, verifiedSHA) = resolveVerifiedBundledHelper(),
-              let cmd = try? PrivilegedHelperRunner.stagedShellCommand(
-                  helperPath: verifiedURL.path,
-                  subcommand: .install,
-                  expectedSHA256: verifiedSHA
-              ) else {
-            errorBanner = "Cannot copy install command: bundled helper failed signature/integrity verification."
-            refreshInstallationState()
-            return
+
+        isBusy = true
+        errorBanner = nil
+        warningBanner = nil
+        statusBanner = nil
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isBusy = false }
+
+            let cmd = await Task.detached(priority: .userInitiated) { () -> String? in
+                guard let (verifiedURL, verifiedSHA) = Self.resolveVerifiedBundledHelper() else {
+                    return nil
+                }
+                return try? PrivilegedHelperRunner.stagedShellCommand(
+                    helperPath: verifiedURL.path,
+                    subcommand: .install,
+                    expectedSHA256: verifiedSHA
+                )
+            }.value
+
+            guard let cmd else {
+                self.errorBanner = "Cannot copy install command: bundled helper failed signature/integrity verification."
+                self.refreshInstallationState()
+                return
+            }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(cmd, forType: .string)
+            self.statusBanner = "Verified install command copied to clipboard."
         }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(cmd, forType: .string)
-        statusBanner = "Verified install command copied to clipboard."
     }
 
     public func setLaunchAtLogin(_ enabled: Bool) {
@@ -732,58 +844,101 @@ public final class HodorViewModel {
         NSApplication.shared.terminate(nil)
     }
 
+    /// Single-flight coalesced installation state inspection caching both bundled and installed helper hashes (P1-12).
     public func refreshInstallationState() {
-        let bundleURL = Bundle.main.bundleURL
-        let connected = isConnected
-        let snap = snapshot
-        let cachedHash = cachedBundledHelperHash
+        if isCheckingInstallation {
+            needsInstallationRecheck = true
+            return
+        }
+        isCheckingInstallation = true
 
-        installationCheckTask?.cancel()
         installationCheckTask = Task { @MainActor [weak self] in
-            let (state, updatedCache) = await Task.detached(priority: .utility) { () -> (DaemonInstallationState, CachedBundledHelperHash?) in
-                let result = DaemonInstallationInspector.collectFacts(
-                    bundleURL: bundleURL,
-                    isXPCConnected: connected,
-                    snapshot: snap,
-                    cachedBundledHelperHash: cachedHash
-                )
-                return (DaemonInstallationEvaluator.evaluate(result.facts), result.updatedCache)
-            }.value
-
-            guard !Task.isCancelled, let self else { return }
-            self.cachedBundledHelperHash = updatedCache
-            self.installationState = state
-
-            // Reconcile timed-out uninstall once filesystem & XPC confirm `.notInstalled`.
-            if case .uninstall = self.pendingTimeoutOperation,
-               !self.isConnected,
-               state == .notInstalled {
-                self.pendingTimeoutOperation = nil
-                self.timeoutReconciliationTask?.cancel()
-                self.timeoutReconciliationTask = nil
-                await self.finalizeUninstallCleanup(backgroundCompleted: true)
+            guard let self else { return }
+            defer {
+                self.isCheckingInstallation = false
+                self.installationCheckTask = nil
             }
+
+            repeat {
+                self.needsInstallationRecheck = false
+                let bundleURL = Bundle.main.bundleURL
+                let connected = self.isConnected
+                let snap = self.snapshot
+                let cachedBundled = self.cachedBundledHelperHash
+                let cachedInstalled = self.cachedInstalledBinaryHash
+
+                let result = await Task.detached(priority: .utility) { () -> (
+                    state: DaemonInstallationState,
+                    updatedBundled: CachedBundledHelperHash?,
+                    updatedInstalled: CachedBundledHelperHash?
+                ) in
+                    let collected = DaemonInstallationInspector.collectFacts(
+                        bundleURL: bundleURL,
+                        isXPCConnected: connected,
+                        snapshot: snap,
+                        cachedBundledHelperHash: cachedBundled,
+                        cachedInstalledBinaryHash: cachedInstalled
+                    )
+                    return (
+                        DaemonInstallationEvaluator.evaluate(collected.facts),
+                        collected.updatedCache,
+                        collected.updatedInstalledCache
+                    )
+                }.value
+
+                self.cachedBundledHelperHash = result.updatedBundled
+                self.cachedInstalledBinaryHash = result.updatedInstalled
+                self.installationState = result.state
+
+                // P1-12: Launch background uninstall finalization in a dedicated `privilegedTask`
+                // guarded by `privilegedOperationTitle` rather than inside `installationCheckTask`.
+                if case .uninstall = self.pendingTimeoutOperation,
+                   !self.isConnected,
+                   result.state == .notInstalled,
+                   !self.isPrivilegedOperationRunning {
+                    self.pendingTimeoutOperation = nil
+                    self.timeoutReconciliationTask?.cancel()
+                    self.timeoutReconciliationTask = nil
+                    self.privilegedOperationTitle = "Finalizing Uninstall…"
+                    self.privilegedTask = Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        defer {
+                            self.privilegedOperationTitle = nil
+                            self.privilegedTask = nil
+                        }
+                        await self.finalizeUninstallCleanup(backgroundCompleted: true)
+                    }
+                }
+            } while self.needsInstallationRecheck
+        }
+    }
+
+    public nonisolated static func launchAtLoginState(for status: SMAppService.Status) -> (enabled: Bool, note: String?) {
+        switch status {
+        case .enabled:
+            return (true, nil)
+        case .requiresApproval:
+            return (false, "Requires approval in System Settings > Login Items.")
+        case .notFound:
+            // UI-04: Do not display the /Applications install note for .notFound.
+            return (false, nil)
+        case .notRegistered:
+            return (false, nil)
+        @unknown default:
+            return (false, nil)
         }
     }
 
     private func refreshLaunchAtLoginState() {
-        switch SMAppService.mainApp.status {
-        case .enabled:
-            launchAtLoginEnabled = true
-            launchAtLoginNote = nil
-        case .requiresApproval:
-            launchAtLoginEnabled = false
-            launchAtLoginNote = "Requires approval in System Settings > Login Items."
-        case .notFound:
-            launchAtLoginEnabled = false
-            launchAtLoginNote = "Install Hodor.app in /Applications to enable Launch at Login."
-        case .notRegistered:
-            launchAtLoginEnabled = false
-            launchAtLoginNote = nil
-        @unknown default:
-            launchAtLoginEnabled = false
-            launchAtLoginNote = nil
-        }
+        let state = Self.launchAtLoginState(for: SMAppService.mainApp.status)
+        launchAtLoginEnabled = state.enabled
+        launchAtLoginNote = state.note
+    }
+
+    /// Testing helper to inject live connection state & snapshot without a live MachService.
+    public func applyStateForTesting(isConnected: Bool, snapshot: HodorStatusSnapshot?) {
+        self.isConnected = isConnected
+        self.snapshot = snapshot
     }
 
     private func applySnapshot(_ snap: HodorStatusSnapshot, generation snapshotGeneration: UInt64) {
@@ -836,8 +991,15 @@ public final class HodorViewModel {
                     self.warningBanner = nil
                     self.statusBanner = successMsg
                 }
-            case .restore:
-                if !snap.recoveryRequired && !snap.ownedByHodor && snap.sleepDisabledActual == false {
+            case .restore(let expectedTarget, let minSeq, let minGen):
+                if Self.doesRestoreTimeoutSnapshotConverge(
+                    snap: snap,
+                    expectedTarget: expectedTarget,
+                    snapshotSequence: self.snapshotSequence,
+                    minSnapshotSequence: minSeq,
+                    snapshotGeneration: snapshotGeneration,
+                    minObserverGeneration: minGen
+                ) {
                     self.pendingTimeoutOperation = nil
                     self.timeoutReconciliationTask?.cancel()
                     self.timeoutReconciliationTask = nil

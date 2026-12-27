@@ -113,7 +113,8 @@ public enum BinaryIdentity {
         to destinationPath: String,
         mode: mode_t = 0o755,
         ownerUID: uid_t? = nil,
-        ownerGID: gid_t? = nil
+        ownerGID: gid_t? = nil,
+        requireRootOwnedNonWritable: Bool = false
     ) throws -> String {
         let srcFD = open(sourcePath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard srcFD >= 0 else {
@@ -127,6 +128,14 @@ public enum BinaryIdentity {
         }
         guard (srcStat.st_mode & S_IFMT) == S_IFREG else {
             throw StateStoreError.insecurePath("Source binary \(sourcePath) is not a regular file")
+        }
+        if requireRootOwnedNonWritable {
+            guard srcStat.st_uid == 0 else {
+                throw StateStoreError.insecurePath("Source file \(sourcePath) is not owned by root (uid=\(srcStat.st_uid))")
+            }
+            guard (srcStat.st_mode & 0o022) == 0 else {
+                throw StateStoreError.insecurePath("Source file \(sourcePath) has insecure group/world write permissions")
+            }
         }
 
         let destURL = URL(fileURLWithPath: destinationPath)

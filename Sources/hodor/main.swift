@@ -435,23 +435,18 @@ struct HodorCLI {
         // Capture pre-install daemon PID (if currently reachable) for post-bootstrap readiness verification.
         let previousPID: pid_t? = (try? XPCClient().getStatus())?.daemonPID
 
-        // Pre-flight 1: inspect, read, AND validate structure of existing plist.
-        var plistStat = stat()
-        if lstat(HodorConstants.plistInstallPath, &plistStat) == 0 {
-            do {
-                let data = try Data(contentsOf: URL(fileURLWithPath: HodorConstants.plistInstallPath))
+        // Pre-flight 1 (P1-09): read existing plist via single O_NOFOLLOW | O_NONBLOCK FD + fstat root/mode check.
+        do {
+            if let data = try readTrustedRootRegularFileIfPresent(atPath: HodorConstants.plistInstallPath) {
                 _ = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
                 previousPlistData = data
-            } catch {
-                fputs("Error: existing plist is unreadable or malformed (\(error.localizedDescription)); aborting install.\n", stderr)
-                exit(1)
             }
-        } else if errno != ENOENT {
-            fputs("Error: cannot inspect existing plist (\(String(cString: strerror(errno)))); aborting install.\n", stderr)
+        } catch {
+            fputs("Error: existing plist is unreadable, untrusted, or malformed (\(error.localizedDescription)); aborting install.\n", stderr)
             exit(1)
         }
 
-        // Pre-flight 2: ensure helper directory exists and back up existing binary before any mutation.
+        // Pre-flight 2: ensure helper directory exists and back up existing binary via single trusted FD (P1-09).
         do {
             if !fm.fileExists(atPath: helperDir) {
                 try fm.createDirectory(atPath: helperDir, withIntermediateDirectories: true)
@@ -462,23 +457,20 @@ struct HodorCLI {
             exit(1)
         }
 
-        var binStat = stat()
-        if lstat(HodorConstants.binaryInstallPath, &binStat) == 0 {
-            do {
-                previousBinarySHA256 = try BinaryIdentity.copyRegularFileAtomically(
-                    from: HodorConstants.binaryInstallPath,
-                    to: backupBinaryPath,
-                    mode: 0o755,
-                    ownerUID: 0,
-                    ownerGID: 0
-                )
-                hasBinaryBackup = true
-            } catch {
-                fputs("Error: failed to back up existing binary before install (\(error.localizedDescription)); aborting without changes.\n", stderr)
-                exit(1)
-            }
-        } else if errno != ENOENT {
-            fputs("Error: cannot inspect existing binary (\(String(cString: strerror(errno)))); aborting install.\n", stderr)
+        do {
+            previousBinarySHA256 = try BinaryIdentity.copyRegularFileAtomically(
+                from: HodorConstants.binaryInstallPath,
+                to: backupBinaryPath,
+                mode: 0o755,
+                ownerUID: 0,
+                ownerGID: 0,
+                requireRootOwnedNonWritable: true
+            )
+            hasBinaryBackup = true
+        } catch StateStoreError.posixFailure(let op, let code) where op == "open(source)" && code == ENOENT {
+            // Fresh install: no pre-existing binary to back up.
+        } catch {
+            fputs("Error: failed to back up existing binary before install (\(error.localizedDescription)); aborting without changes.\n", stderr)
             exit(1)
         }
 
@@ -543,10 +535,9 @@ struct HodorCLI {
                             to: HodorConstants.binaryInstallPath,
                             mode: 0o755,
                             ownerUID: 0,
-                            ownerGID: 0
+                            ownerGID: 0,
+                            requireRootOwnedNonWritable: true
                         )
-                        try? fm.removeItem(atPath: backupBinaryPath)
-                        hasBinaryBackup = false
                     } catch {
                         rollbackVerified = false
                         fputs("Warning: rollback failed to restore binary (\(error.localizedDescription)); backup retained at \(backupBinaryPath).\n", stderr)
@@ -559,9 +550,6 @@ struct HodorCLI {
                         fputs("Warning: rollback failed to remove newly installed binary: \(error.localizedDescription)\n", stderr)
                     }
                 }
-            } else if hasBinaryBackup {
-                try? fm.removeItem(atPath: backupBinaryPath)
-                hasBinaryBackup = false
             }
 
             if createdSymlink {
@@ -627,9 +615,18 @@ struct HodorCLI {
                 }
             }
 
+            // P1-09: Delete backupBinaryPath ONLY after binary, plist, and service readiness are all verified.
+            if rollbackVerified && hasBinaryBackup {
+                try? fm.removeItem(atPath: backupBinaryPath)
+                hasBinaryBackup = false
+            }
+
             if rollbackVerified {
                 fputs("Error: \(reason) Rollback completed and previous state verified.\n", stderr)
             } else {
+                if hasBinaryBackup {
+                    fputs("Warning: backup retained at \(backupBinaryPath).\n", stderr)
+                }
                 fputs("Error: \(reason) Rollback encountered errors; inspect warnings above.\n", stderr)
             }
             exit(1)
@@ -682,7 +679,10 @@ struct HodorCLI {
                 }
             }
 
-            createdSymlink = installConvenienceSymlinkIfSafe()
+            let symlinkResult = installConvenienceSymlinkIfSafe()
+            if case .created = symlinkResult {
+                createdSymlink = true
+            }
 
             let plistData = Data(launchDaemonPlistXML().utf8)
             try plistData.write(to: URL(fileURLWithPath: HodorConstants.plistInstallPath), options: .atomic)
@@ -727,9 +727,18 @@ struct HodorCLI {
 
             print("Installed and verified \(HodorConstants.launchDaemonLabel) (pid \(verifiedSnap.daemonPID), v\(HodorVersion.marketingVersion) (\(HodorVersion.buildNumber)), XPC: \(HodorConstants.machServiceName)).")
             print("Binary:  \(HodorConstants.binaryInstallPath)")
-            print("Symlink: \(HodorConstants.cliSymlinkPath)")
+            switch symlinkResult {
+            case .created, .alreadyConfigured:
+                print("Symlink: \(HodorConstants.cliSymlinkPath)")
+            case .skipped(let reason):
+                print("Symlink: skipped (\(reason))")
+            }
             print("Plist:   \(HodorConstants.plistInstallPath)")
-            print("Admin users can now control Hodor without sudo: `hodor on [--for 1h] [--until-unplug]`")
+            if case .skipped = symlinkResult {
+                print("Admin users can now control Hodor without sudo: `\(HodorConstants.binaryInstallPath) on [--for 1h] [--until-unplug]`")
+            } else {
+                print("Admin users can now control Hodor without sudo: `hodor on [--for 1h] [--until-unplug]`")
+            }
         } catch {
             rollbackPostReplacement(reason: "error during install: \(error.localizedDescription).")
         }
@@ -855,19 +864,21 @@ struct HodorCLI {
             ?? preState?.uninstallVerifiedTarget
 
         // 1. Live daemon teardown via maintenance mode (if daemon currently holds daemon.lock or legacy lock).
-        var initialDaemonLock: DaemonLockHandle?
+        // P1-09: If initialDaemonLock succeeds (daemon offline), hold it continuously across bootout & cleanup
+        // to eliminate TOCTOU; if prepareUninstall succeeded and bootout/lock fails, recover daemon out of maintenanceMode.
+        var heldLockLease: DaemonLockHandle?
+        var preparedMaintenanceMode = false
         do {
-            initialDaemonLock = try store.acquireDaemonLockLease()
+            heldLockLease = try store.acquireDaemonLockLease()
         } catch {
             fputs("Error: cannot inspect daemon.lock before uninstall: \(error.localizedDescription)\n", stderr)
             exit(1)
         }
+        defer {
+            heldLockLease?.release()
+        }
 
-        if let lease = initialDaemonLock {
-            // Daemon is NOT running; release temporarily so bootout can clean any stale launchd registration.
-            lease.release()
-            initialDaemonLock = nil
-        } else {
+        if heldLockLease == nil {
             // Daemon IS running; request maintenance-mode restore via XPC.
             do {
                 let (ok, errMsg) = try XPCClient().prepareUninstall()
@@ -875,29 +886,52 @@ struct HodorCLI {
                     fputs("Error: daemon failed to prepare uninstall (\(errMsg ?? "unknown")). Aborting.\n", stderr)
                     exit(1)
                 }
+                preparedMaintenanceMode = true
             } catch {
                 fputs("Error: daemon is running but prepareUninstall XPC failed (\(error)). Aborting.\n", stderr)
                 exit(1)
             }
         }
 
+        func recoverDaemonFromMaintenanceIfNeeded() {
+            guard preparedMaintenanceMode else { return }
+            // Sending setEnabled(false) exits maintenanceMode cleanly if daemon is still reachable over XPC.
+            if (try? XPCClient(timeoutSeconds: 2.0).setEnabled(false)) != nil {
+                return
+            }
+            if !isServiceRegisteredInLaunchd(timeoutSeconds: 2.0) {
+                var plistStat = stat()
+                var binStat = stat()
+                if lstat(HodorConstants.plistInstallPath, &plistStat) == 0,
+                   (plistStat.st_mode & S_IFMT) == S_IFREG,
+                   plistStat.st_uid == 0,
+                   (plistStat.st_mode & 0o022) == 0,
+                   lstat(HodorConstants.binaryInstallPath, &binStat) == 0,
+                   (binStat.st_mode & S_IFMT) == S_IFREG,
+                   binStat.st_uid == 0,
+                   (binStat.st_mode & 0o022) == 0 {
+                    _ = runTool("/bin/launchctl", ["bootstrap", "system", HodorConstants.plistInstallPath], timeoutSeconds: 5.0)
+                }
+            }
+        }
+
         // 2. Always attempt label-based bootout even if plist was removed externally.
         let bootout = runTool("/bin/launchctl", ["bootout", "system/\(HodorConstants.launchDaemonLabel)"])
         guard !bootout.timedOut && (bootout.exitCode == 0 || bootout.exitCode == 3 || bootout.exitCode == 113) else {
+            recoverDaemonFromMaintenanceIfNeeded()
             fputs("Error: launchctl bootout failed (exit \(bootout.exitCode), timedOut=\(bootout.timedOut)). Aborting uninstall.\n", stderr)
             exit(1)
         }
 
-        // 3. Acquire exclusive daemon.lock (and legacy lock if present) within 3.0s monotonic deadline.
-        let lockLease: DaemonLockHandle
-        do {
-            lockLease = try store.acquireDaemonLockLease(timeoutSeconds: 3.0)
-        } catch {
-            fputs("Error: daemon still holds daemon.lock after bootout (\(error.localizedDescription)); aborting uninstall to retain recovery state.\n", stderr)
-            exit(1)
-        }
-        defer {
-            lockLease.release()
+        // 3. Acquire exclusive daemon.lock (and legacy lock if present) if we did not already hold it.
+        if heldLockLease == nil {
+            do {
+                heldLockLease = try store.acquireDaemonLockLease(timeoutSeconds: 3.0)
+            } catch {
+                recoverDaemonFromMaintenanceIfNeeded()
+                fputs("Error: daemon still holds daemon.lock after bootout (\(error.localizedDescription)); aborting uninstall to retain recovery state.\n", stderr)
+                exit(1)
+            }
         }
 
         // 4. Authoritatively verify final SleepDisabled value before deleting recovery evidence.
@@ -968,15 +1002,88 @@ struct HodorCLI {
         try FileManager.default.removeItem(atPath: path)
     }
 
-    /// Returns `true` if a new symlink was created by this call.
-    @discardableResult
-    private static func installConvenienceSymlinkIfSafe() -> Bool {
-        let fm = FileManager.default
-        let localBin = "/usr/local/bin"
-        if !fm.fileExists(atPath: localBin) {
-            try? fm.createDirectory(atPath: localBin, withIntermediateDirectories: true)
+    /// Reads a root-owned, non-group/world-writable regular file via a single `O_NOFOLLOW | O_NONBLOCK` FD (P1-09).
+    /// Returns `nil` only when the path does not exist (`ENOENT`).
+    private static func readTrustedRootRegularFileIfPresent(atPath path: String) throws -> Data? {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT { return nil }
+            if errno == ELOOP {
+                throw StateStoreError.insecurePath("\(path) is a symlink")
+            }
+            throw StateStoreError.posixFailure(operation: "open(\(path))", code: errno)
         }
-        guard fm.fileExists(atPath: localBin) else { return false }
+        defer { _ = close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            throw StateStoreError.posixFailure(operation: "fstat(\(path))", code: errno)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw StateStoreError.insecurePath("\(path) is not a regular file")
+        }
+        guard st.st_uid == 0 else {
+            throw StateStoreError.insecurePath("\(path) is not owned by root (uid=\(st.st_uid))")
+        }
+        guard (st.st_mode & 0o022) == 0 else {
+            throw StateStoreError.insecurePath("\(path) has insecure group/world write permissions")
+        }
+
+        var data = Data()
+        var buf = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let n = read(fd, &buf, buf.count)
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw StateStoreError.posixFailure(operation: "read(\(path))", code: errno)
+            }
+            if n == 0 { break }
+            data.append(buf, count: n)
+        }
+        return data
+    }
+
+    private enum ConvenienceSymlinkResult {
+        case created
+        case alreadyConfigured
+        case skipped(reason: String)
+    }
+
+    /// Installs the `/usr/local/bin/hodor` convenience symlink only when `/usr/local` and `/usr/local/bin`
+    /// are trusted root-owned, non-group/world-writable directories (P0-06).
+    private static func installConvenienceSymlinkIfSafe() -> ConvenienceSymlinkResult {
+        let fm = FileManager.default
+        for dir in ["/usr/local", "/usr/local/bin"] {
+            if mkdir(dir, 0o755) == 0 {
+                let fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                guard fd >= 0 else {
+                    return .skipped(reason: "unable to verify newly created \(dir)")
+                }
+                defer { _ = close(fd) }
+                var createdStat = stat()
+                guard fstat(fd, &createdStat) == 0,
+                      (createdStat.st_mode & S_IFMT) == S_IFDIR,
+                      createdStat.st_uid == 0,
+                      fchown(fd, 0, 0) == 0,
+                      fchmod(fd, 0o755) == 0 else {
+                    return .skipped(reason: "unable to secure \(dir)")
+                }
+            } else if errno == EEXIST {
+                var dirStat = stat()
+                guard lstat(dir, &dirStat) == 0,
+                      (dirStat.st_mode & S_IFMT) == S_IFDIR,
+                      dirStat.st_uid == 0,
+                      (dirStat.st_mode & 0o022) == 0 else {
+                    return .skipped(reason: "\(dir) is not root-owned or is group/world-writable")
+                }
+            } else {
+                return .skipped(reason: "cannot prepare \(dir)")
+            }
+        }
+        let localBin = "/usr/local/bin"
+        guard fm.fileExists(atPath: localBin) else {
+            return .skipped(reason: "\(localBin) does not exist")
+        }
 
         var st = stat()
         if lstat(HodorConstants.cliSymlinkPath, &st) == 0 {
@@ -984,15 +1091,15 @@ struct HodorCLI {
                   let dest = try? fm.destinationOfSymbolicLink(atPath: HodorConstants.cliSymlinkPath),
                   dest == HodorConstants.binaryInstallPath else {
                 fputs("Note: skipping \(HodorConstants.cliSymlinkPath) (already exists and is not owned by Hodor).\n", stderr)
-                return false
+                return .skipped(reason: "already exists and is not owned by Hodor")
             }
-            return false
+            return .alreadyConfigured
         }
         do {
             try fm.createSymbolicLink(atPath: HodorConstants.cliSymlinkPath, withDestinationPath: HodorConstants.binaryInstallPath)
-            return true
+            return .created
         } catch {
-            return false
+            return .skipped(reason: "symlink creation failed: \(error.localizedDescription)")
         }
     }
 

@@ -61,23 +61,29 @@ public enum Reconciler {
         }
 
         let ownedBootMismatch = next.ownedByHodor && next.bootID != currentBootID
+        let sameBootOwnedHold = next.ownedByHodor && next.bootID == currentBootID
         let configBootMismatch = inputs.config.enabled
             && (inputs.config.sessionBootID == nil || inputs.config.sessionBootID != currentBootID)
         let rebootDetected = ownedBootMismatch || configBootMismatch
+        // Safety latches belong to the active boot session: only clear them on an actual cross-boot
+        // transition, never when `ownedByHodor` proves we are still on the same boot (P0-R6-01).
+        let clearSafetyLatchesForReboot = ownedBootMismatch || (!sameBootOwnedHold && configBootMismatch)
 
         // Evaluate CURRENT safety telemetry AND session boundaries BEFORE pending restoration (P1-R3-01, P1-R4-02).
         let wasLowBattLatched = next.lowBatteryLatched
         let wasThermalLatched = next.thermalLatched
         let powerTelemetryUnsafe = !inputs.power.isValid || (!inputs.power.onAC && inputs.power.percent == nil)
 
-        if rebootDetected {
+        if clearSafetyLatchesForReboot {
             next.lowBatteryLatched = false
             next.thermalLatched = false
             next.pendingEmergencySleep = false
         } else {
             if next.lowBatteryLatched {
                 let recoveredByAC = inputs.power.isValid && inputs.power.onAC
-                let recoveredByPct = inputs.power.isValid && (inputs.power.percent ?? -1) >= inputs.config.recoveryBatteryThreshold
+                let recoveredByPct = !inputs.configUnavailable
+                    && inputs.power.isValid
+                    && (inputs.power.percent ?? -1) >= inputs.config.recoveryBatteryThreshold
                 if recoveredByAC || recoveredByPct {
                     next.lowBatteryLatched = false
                 }
@@ -178,8 +184,9 @@ public enum Reconciler {
             if inputs.maintenanceMode {
                 cleared.uninstallVerifiedTarget = pendingTarget
             }
+            cleared.ownershipSyncPending = false
             cleared.lastError = nil
-            return finalize(current: currentState, next: cleared, actions: actions, now: now)
+            return finalize(current: currentState, next: cleared, actions: actions, now: now, isRebootRecovery: ownedBootMismatch)
         }
 
         // 1b. Pending config reset independent of ownership (P1-R2-01, P1-R3-06).
@@ -257,6 +264,7 @@ public enum Reconciler {
                     }
                 } else {
                     next.lastError = "Cannot verify current SleepDisabled during uninstall preparation"
+                    return finalize(current: currentState, next: next, actions: actions, now: now, readbackUnavailable: true)
                 }
             }
             return finalize(current: currentState, next: next, actions: actions, now: now)
@@ -287,15 +295,18 @@ public enum Reconciler {
             next.ownedByHodor = false
             next.originalDisableSleep = nil
             next.bootID = nil
-            next.lowBatteryLatched = false
-            next.thermalLatched = false
+            if clearSafetyLatchesForReboot {
+                next.lowBatteryLatched = false
+                next.thermalLatched = false
+            }
             next.pendingRestoreTarget = nil
             next.pendingConfigReset = false
             next.pendingEmergencySleep = false
             next.emergencySleepCompletedInProcess = false
+            next.ownershipSyncPending = false
             next.uninstallVerifiedTarget = nil
             next.lastError = nil
-            return finalize(current: currentState, next: next, actions: actions, now: now)
+            return finalize(current: currentState, next: next, actions: actions, now: now, isRebootRecovery: ownedBootMismatch)
         }
 
         let effectiveDesiredEnabled = inputs.config.enabled
@@ -310,10 +321,11 @@ public enum Reconciler {
             next.uninstallVerifiedTarget = nil
             next.manualRecoveryInProgress = false
             next.emergencySleepCompletedInProcess = false
+            var readbackUnavailable = false
             if !next.ownedByHodor {
                 guard let currentActual = inputs.sleepDisabledActual else {
                     next.lastError = "Cannot read current SleepDisabled; refusing to enable"
-                    return finalize(current: currentState, next: next, actions: actions, now: now)
+                    return finalize(current: currentState, next: next, actions: actions, now: now, readbackUnavailable: true)
                 }
                 next.ownedByHodor = true
                 next.originalDisableSleep = currentActual
@@ -321,6 +333,7 @@ public enum Reconciler {
                 next.pendingRestoreTarget = nil
                 next.pendingConfigReset = false
                 next.pendingEmergencySleep = false
+                next.ownershipSyncPending = false
                 next.lastError = nil
                 next.updatedAt = now
                 actions.append(.persistState(next))
@@ -328,8 +341,17 @@ public enum Reconciler {
                     actions.append(.setSleepDisabled(true))
                 }
             } else {
+                // P1-02: If previous ownership commit suffered a post-commit fsync/backup failure,
+                // complete durable persistence BEFORE re-issuing SleepDisabled=1.
+                if next.ownershipSyncPending {
+                    next.ownershipSyncPending = false
+                    next.lastError = nil
+                    next.updatedAt = now
+                    actions.append(.persistState(next))
+                }
                 if inputs.sleepDisabledActual == nil {
                     next.lastError = "Unable to verify current SleepDisabled state"
+                    readbackUnavailable = true
                 } else if inputs.sleepDisabledActual == false {
                     actions.append(.setSleepDisabled(true))
                     next.lastError = nil
@@ -342,7 +364,7 @@ public enum Reconciler {
                 actions.append(.displaySleepNow)
             }
 
-            return finalize(current: currentState, next: next, actions: actions, now: now)
+            return finalize(current: currentState, next: next, actions: actions, now: now, readbackUnavailable: readbackUnavailable)
         }
 
         // 5. Disable / Release path.
@@ -413,7 +435,9 @@ public enum Reconciler {
         current: PersistedState,
         next: PersistedState,
         actions: [ReconcileAction],
-        now: Date
+        now: Date,
+        isRebootRecovery: Bool = false,
+        readbackUnavailable: Bool = false
     ) -> ReconcileResult {
         var finalActions = actions
         var finalNext = next
@@ -429,6 +453,11 @@ public enum Reconciler {
         } else {
             finalNext.updatedAt = lastPersisted.updatedAt
         }
-        return ReconcileResult(nextState: finalNext, actions: finalActions)
+        return ReconcileResult(
+            nextState: finalNext,
+            actions: finalActions,
+            isRebootRecovery: isRebootRecovery,
+            readbackUnavailable: readbackUnavailable
+        )
     }
 }

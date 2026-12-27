@@ -57,10 +57,12 @@ public enum ReconcileExecutor {
         power: PowerControlling,
         initialActual: Bool? = nil,
         now: Date = Date(),
-        canExecuteEmergencySleep: (() -> Bool)? = nil
+        fallbackResetConfig: HodorConfig? = nil,
+        canExecuteEmergencySleep: (() -> Bool)? = nil,
+        canExecuteDisplaySleep: (() -> Bool)? = nil
     ) -> ExecutionOutcome {
         var liveState = currentState
-        var needsRetry = false
+        var needsRetry = result.readbackUnavailable
         var lastError: String?
         var verifiedActual = initialActual
         var configResetCommitted = false
@@ -88,6 +90,7 @@ public enum ReconcileExecutor {
                     liveState = targetState
                     liveState.pendingIntentUncommitted = false
                     liveState.durableOwnershipEstablished = targetState.ownedByHodor
+                    liveState.ownershipSyncPending = false
                     liveState.emergencySleepCompletedInProcess = targetState.pendingEmergencySleep ? prevEmergencyCompleted : false
                 } catch {
                     let msg = "Failed to persist state: \(error.localizedDescription)"
@@ -96,24 +99,31 @@ public enum ReconcileExecutor {
                         && liveState.durableOwnershipEstablished
                         && targetState.pendingRestoreTarget != nil
                         && targetState.pendingRestoreTarget == liveState.originalDisableSleep
+                    // P0-04: Allow reboot recovery from an older boot session to restore SleepDisabled=0
+                    // even under sustained storage failure (ENOSPC/EIO) when durable ownership is established.
+                    let isRebootSafetyRelease = result.isRebootRecovery
+                        && liveState.durableOwnershipEstablished
+                        && targetState.pendingRestoreTarget == false
+                        && targetState.pendingRestoreTarget == liveState.originalDisableSleep
                     let isPendingReleaseOrReset = targetState.pendingRestoreTarget != nil
                         || targetState.pendingConfigReset
                         || targetState.pendingEmergencySleep
 
                     if isPostCommit {
-                        // Primary file on disk ALREADY contains `targetState` (P1-R4-05, P0-R5-01, P1-R5-01).
-                        // Sync in-memory state with primary disk and keep `pendingIntentUncommitted = false`
-                        // because the primary commit already succeeded; keep `needsRetry = true` to repair backup/dir sync.
+                        // Primary file on disk ALREADY contains `targetState` (P1-R4-05, P0-R5-01, P1-R5-01, P1-02).
+                        // Sync in-memory state with primary disk and mark `ownershipSyncPending` when acquiring ownership
+                        // so subsequent reconciles complete fsync/backup BEFORE issuing SleepDisabled=1.
                         let prevEmergencyCompleted = liveState.emergencySleepCompletedInProcess
                         liveState = targetState
                         liveState.durableOwnershipEstablished = targetState.ownedByHodor
+                        liveState.ownershipSyncPending = targetState.ownedByHodor
                         liveState.emergencySleepCompletedInProcess = targetState.pendingEmergencySleep ? prevEmergencyCompleted : false
                         liveState.pendingIntentUncommitted = false
                         liveState.lastError = msg
                         needsRetry = true
                         lastError = msg
-                        if isEmergencySafetyRelease || isPendingReleaseOrReset {
-                            // Never deadlock emergency safety release or pending restores/resets on backup/fsync errors.
+                        if isEmergencySafetyRelease || isRebootSafetyRelease || isPendingReleaseOrReset {
+                            // Never deadlock emergency/reboot safety release or pending restores/resets on backup/fsync errors.
                             continue
                         }
                         return ExecutionOutcome(
@@ -127,10 +137,10 @@ public enum ReconcileExecutor {
                     }
 
                     // Pre-commit persistence failure.
-                    if isEmergencySafetyRelease {
-                        // P0-R4-03: Durable ownership of `originalDisableSleep` is already established on disk.
+                    if isEmergencySafetyRelease || isRebootSafetyRelease {
+                        // P0-R4-03 & P0-04: Durable ownership of `originalDisableSleep` is already established on disk.
                         // Do NOT trap the MacBook with SleepDisabled=1 under sustained storage failure during
-                        // low-battery or critical thermal emergency — record retry intent and proceed to release!
+                        // low-battery/thermal emergency or post-reboot recovery — record retry intent and proceed to release!
                         liveState.pendingRestoreTarget = targetState.pendingRestoreTarget
                         if targetState.pendingConfigReset {
                             liveState.pendingConfigReset = true
@@ -180,7 +190,7 @@ public enum ReconcileExecutor {
                     return ExecutionOutcome(
                         finalState: liveState,
                         succeeded: false,
-                        needsRetry: isRecoveryIntent,
+                        needsRetry: isRecoveryIntent || result.readbackUnavailable,
                         errorMessage: msg,
                         verifiedSleepDisabled: verifiedActual,
                         configResetCommitted: configResetCommitted
@@ -225,7 +235,8 @@ public enum ReconcileExecutor {
                 case .valid(let loaded):
                     cfg = loaded
                 case .missing, .corrupt, .ioError:
-                    cfg = HodorConfig()
+                    // P1-R10-01: Preserve any caller-supplied cached custom thresholds during config reset.
+                    cfg = fallbackResetConfig ?? HodorConfig()
                 }
                 cfg.enabled = false
                 cfg.deadline = nil
@@ -266,6 +277,10 @@ public enum ReconcileExecutor {
                 }
 
             case .displaySleepNow:
+                // P1-04: Revalidate live lid-closed and built-in-only display state immediately before displaysleepnow.
+                if let check = canExecuteDisplaySleep, !check() {
+                    continue
+                }
                 do {
                     try power.displaySleepNow()
                 } catch {

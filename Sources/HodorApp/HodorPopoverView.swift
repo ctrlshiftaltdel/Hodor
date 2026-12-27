@@ -175,12 +175,6 @@ public struct HodorPopoverView: View {
                         .padding(.vertical, 3)
                         .background(Color.accentColor.opacity(0.15), in: Capsule())
                 }
-            } else if vm.isConnected, vm.snapshot?.untilUnplug == true, vm.isHolding {
-                Text("Until Unplug")
-                    .font(.caption2)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Color.accentColor.opacity(0.15), in: Capsule())
             }
         }
     }
@@ -302,13 +296,10 @@ public struct HodorPopoverView: View {
     private func primaryControlSection(snap: HodorStatusSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Button(action: { vm.toggleHold() }) {
-                HStack {
-                    Image(systemName: (vm.isHolding || snap.desiredEnabled) ? "lock.open.fill" : "lock.shield.fill")
-                    Text(vm.primaryButtonTitle)
-                        .fontWeight(.semibold)
-                    Spacer()
-                }
-                .padding(.vertical, 4)
+                Text(vm.primaryButtonTitle)
+                    .fontWeight(.semibold)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
             }
             .buttonStyle(.borderedProminent)
             .tint((vm.isHolding || snap.desiredEnabled) ? .orange : .accentColor)
@@ -316,13 +307,22 @@ public struct HodorPopoverView: View {
 
             HStack(spacing: 6) {
                 ForEach(HoldPreset.allCases) { preset in
-                    Button(preset.rawValue) {
-                        vm.activatePreset(preset)
+                    if vm.isPresetActive(preset, snap: snap) {
+                        Button(preset.rawValue) {
+                            vm.activatePreset(preset)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.accentColor)
+                        .controlSize(.small)
+                        .disabled(vm.isAnyOperationBusy || snap.recoveryRequired || snap.maintenanceMode)
+                    } else {
+                        Button(preset.rawValue) {
+                            vm.activatePreset(preset)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(vm.isAnyOperationBusy || snap.recoveryRequired || snap.maintenanceMode)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .tint(isPresetActive(preset, snap: snap) ? .accentColor : nil)
-                    .disabled(vm.isAnyOperationBusy || snap.recoveryRequired || snap.maintenanceMode)
                 }
             }
         }
@@ -386,7 +386,7 @@ public struct HodorPopoverView: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .frame(width: 10, alignment: .center)
-                    Text("Settings & Protection")
+                    Text("Settings")
                         .font(.caption.weight(.medium))
                     Spacer()
                 }
@@ -629,17 +629,6 @@ public struct HodorPopoverView: View {
         return vm.isHolding ? .green : .secondary
     }
 
-    private func isPresetActive(_ preset: HoldPreset, snap: HodorStatusSnapshot) -> Bool {
-        guard snap.desiredEnabled else { return false }
-        switch preset {
-        case .untilUnplug:
-            return snap.untilUnplug
-        case .indefinite:
-            return !snap.untilUnplug && snap.deadline == nil
-        case .thirtyMinutes, .oneHour, .twoHours:
-            return snap.deadline != nil && vm.selectedPreset == preset
-        }
-    }
 
     private func formatRemaining(_ seconds: TimeInterval) -> String {
         guard seconds.isFinite, seconds > 0 else { return "00:00" }

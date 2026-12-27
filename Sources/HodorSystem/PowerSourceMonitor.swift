@@ -7,7 +7,33 @@ import IOKit.ps
 public final class PowerSourceMonitor: @unchecked Sendable {
     public typealias Callback = @Sendable (PowerSnapshot) -> Void
 
+    /// Lifetime-safe weak callback bridge preventing C-callback use-after-free (P1-07).
+    private final class CallbackBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var owner: PowerSourceMonitor?
+
+        init(owner: PowerSourceMonitor) {
+            self.owner = owner
+        }
+
+        func currentOwner() -> PowerSourceMonitor? {
+            lock.lock()
+            let current = owner
+            lock.unlock()
+            return current
+        }
+
+        func invalidate() {
+            lock.lock()
+            owner = nil
+            lock.unlock()
+        }
+    }
+
+    private let lifecycleQueue = DispatchQueue(label: "com.hodor.power.lifecycle")
     private var runLoopSource: CFRunLoopSource?
+    private var callbackBox: CallbackBox?
+    private var retainedBoxPtr: UnsafeMutableRawPointer?
     private let callback: Callback
 
     public init(callback: @escaping Callback) {
@@ -91,27 +117,63 @@ public final class PowerSourceMonitor: @unchecked Sendable {
     }
 
     public func start() -> Bool {
-        let context = Unmanaged.passUnretained(self).toOpaque()
-        let cCallback: IOPowerSourceCallbackType = { ctx in
-            guard let ctx else { return }
-            let instance = Unmanaged<PowerSourceMonitor>.fromOpaque(ctx).takeUnretainedValue()
-            instance.callback(PowerSourceMonitor.readCurrentSnapshot())
-        }
+        lifecycleQueue.sync {
+            if runLoopSource != nil {
+                return true
+            }
 
-        guard let source = IOPSNotificationCreateRunLoopSource(cCallback, context)?.takeRetainedValue() else {
-            HodorLog.power.error("Failed to create IOPSNotificationCreateRunLoopSource")
-            return false
+            let box = CallbackBox(owner: self)
+            let boxPtr = Unmanaged.passRetained(box).toOpaque()
+
+            let cCallback: IOPowerSourceCallbackType = { ctx in
+                guard let ctx else { return }
+                let box = Unmanaged<CallbackBox>.fromOpaque(ctx).takeUnretainedValue()
+                box.currentOwner()?.handlePowerNotification()
+            }
+
+            guard let source = IOPSNotificationCreateRunLoopSource(cCallback, boxPtr)?.takeRetainedValue() else {
+                box.invalidate()
+                Unmanaged<CallbackBox>.fromOpaque(boxPtr).release()
+                HodorLog.power.error("Failed to create IOPSNotificationCreateRunLoopSource")
+                return false
+            }
+
+            self.callbackBox = box
+            self.retainedBoxPtr = boxPtr
+            self.runLoopSource = source
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+            return true
         }
-        self.runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
-        return true
     }
 
     public func stop() {
-        if let source = runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .defaultMode)
-            CFRunLoopSourceInvalidate(source)
+        lifecycleQueue.sync {
+            let source = runLoopSource
+            let box = callbackBox
+            let boxPtr = retainedBoxPtr
             runLoopSource = nil
+            callbackBox = nil
+            retainedBoxPtr = nil
+
+            box?.invalidate()
+
+            if let source {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .defaultMode)
+                CFRunLoopSourceInvalidate(source)
+            }
+
+            if let boxPtr {
+                let rawBits = UInt(bitPattern: boxPtr)
+                DispatchQueue.main.async {
+                    if let ptr = UnsafeMutableRawPointer(bitPattern: rawBits) {
+                        Unmanaged<CallbackBox>.fromOpaque(ptr).release()
+                    }
+                }
+            }
         }
+    }
+
+    private func handlePowerNotification() {
+        callback(Self.readCurrentSnapshot())
     }
 }

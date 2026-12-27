@@ -618,4 +618,137 @@ struct PrivilegedAndIdentityTests {
         #expect(delivered.first?.1 == gen1)
         client.stop()
     }
+
+    @Test("v1.0.5 P0-01: validateRootOwnedAncestorChain rejects user-owned paths and accepts root-owned system binaries")
+    func testValidateRootOwnedAncestorChain() throws {
+        let dir = try Self.makeProjectTempDir(prefix: "ancestor-check")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let userFile = dir.appendingPathComponent("helper")
+        try Data("#!/bin/sh\n".utf8).write(to: userFile)
+        // Project temp dir is owned by current non-root user -> must fail.
+        if geteuid() != 0 {
+            #expect(DaemonInstallationInspector.validateRootOwnedAncestorChain(forFilePath: userFile.path) == false)
+        }
+        // System binary /usr/bin/true has root-owned non-writable ancestor chain -> must pass.
+        #expect(DaemonInstallationInspector.validateRootOwnedAncestorChain(forFilePath: "/usr/bin/true") == true)
+    }
+
+    @Test("v1.0.5 P0-06 & P1-08: stagedShellCommand restores umask 022, copies with -X, clears uchg, and traps signals")
+    func testStagedShellCommandUmaskAndSignalTraps() throws {
+        let dir = try Self.makeProjectTempDir(prefix: "stage-hardening")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let helper = dir.appendingPathComponent("com.hodor.daemon")
+        try Data("#!/bin/sh\necho ok\n".utf8).write(to: helper)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
+
+        let sha = try #require(BinaryIdentity.sha256Hex(atPath: helper.path))
+        let cmd = try PrivilegedHelperRunner.stagedShellCommand(
+            helperPath: helper.path,
+            subcommand: .install,
+            expectedSHA256: sha
+        )
+        #expect(cmd.contains("umask 022"))
+        #expect(cmd.contains("EXIT"))
+        #expect(cmd.contains("HUP"))
+        #expect(cmd.contains("INT"))
+        #expect(cmd.contains("TERM"))
+        #expect(cmd.contains("/bin/cp -X --"))
+        #expect(cmd.contains("/usr/bin/chflags -R nouchg"))
+    }
+
+    @Test("v1.0.5 P0-02: terminateTimedOutProcessGroup never sends group SIGKILL after waitid ECHILD / lost ownership")
+    func testTerminateTimedOutProcessGroupOwnershipSafety() {
+        // Case 1: waitid returns ECHILD (.lostOwnership) during grace -> MUST NOT send SIGKILL.
+        var signalsSent1: [(pid_t, Int32)] = []
+        var reapCalls1 = 0
+        var probeCount1 = 0
+        var fakeClock1: UInt64 = 1_000_000
+        PrivilegedHelperRunner.terminateTimedOutProcessGroup(
+            pid: 4242,
+            termGraceNanos: 100_000_000,
+            killGraceNanos: 100_000_000,
+            probeUnreaped: { _ in
+                probeCount1 += 1
+                if probeCount1 == 1 { return .running }
+                if probeCount1 == 2 { return .eintr }
+                return .lostOwnership
+            },
+            sendGroupSignal: { pgid, sig in signalsSent1.append((pgid, sig)) },
+            tryReap: { reapCalls1 += 1; return true },
+            scheduleBackgroundReap: { Issue.record("Unexpected background reap after lost ownership") },
+            sleepMicros: { _ in fakeClock1 &+= 5_000_000 },
+            nowNanos: { fakeClock1 }
+        )
+        #expect(signalsSent1.map(\.1) == [SIGTERM])
+        #expect(reapCalls1 == 0)
+
+        // Case 2: Normal path (.running -> .exitedUnreaped) -> SIGTERM, then SIGKILL while PGID pinned, then reap.
+        var events2: [String] = []
+        var probeCount2 = 0
+        var fakeClock2: UInt64 = 1_000_000
+        PrivilegedHelperRunner.terminateTimedOutProcessGroup(
+            pid: 4243,
+            termGraceNanos: 100_000_000,
+            killGraceNanos: 100_000_000,
+            probeUnreaped: { _ in
+                probeCount2 += 1
+                return probeCount2 == 1 ? .running : .exitedUnreaped
+            },
+            sendGroupSignal: { pgid, sig in
+                events2.append("kill(\(pgid),\(sig == SIGTERM ? "TERM" : "KILL"))")
+            },
+            tryReap: {
+                events2.append("reap")
+                return true
+            },
+            scheduleBackgroundReap: { Issue.record("Unexpected background reap when tryReap succeeded") },
+            sleepMicros: { _ in fakeClock2 &+= 5_000_000 },
+            nowNanos: { fakeClock2 }
+        )
+        #expect(events2 == ["kill(-4243,TERM)", "kill(-4243,KILL)", "reap"])
+    }
+
+    @Test("v1.0.5 P0-01: ad-hoc verifyInstalledHelperIdentity enforces main-bundle sealed SHA-256 and fails closed on missing/invalid/mismatched digests")
+    func testAdHocInstalledHelperIdentityRequiresMatchingSHA256() throws {
+        let dir = try Self.makeProjectTempDir(prefix: "adhoc-id")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let binA = dir.appendingPathComponent("helperA")
+        let binB = dir.appendingPathComponent("helperB")
+        try FileManager.default.copyItem(atPath: "/usr/bin/true", toPath: binA.path)
+        try FileManager.default.copyItem(atPath: "/usr/bin/false", toPath: binB.path)
+
+        let signA = PrivilegedHelperRunner.runProcessInOwnGroup(
+            executablePath: "/usr/bin/codesign",
+            argvStrings: ["/usr/bin/codesign", "-f", "-s", "-", "-i", HodorConstants.launchDaemonLabel, binA.path],
+            timeoutSeconds: 10.0
+        )
+        let signB = PrivilegedHelperRunner.runProcessInOwnGroup(
+            executablePath: "/usr/bin/codesign",
+            argvStrings: ["/usr/bin/codesign", "-f", "-s", "-", "-i", HodorConstants.launchDaemonLabel, binB.path],
+            timeoutSeconds: 10.0
+        )
+        guard case .succeeded = signA, case .succeeded = signB else {
+            Issue.record("Failed to ad-hoc sign test binaries: \(signA) / \(signB)")
+            return
+        }
+
+        let shaA = try #require(BinaryIdentity.sha256Hex(atPath: binA.path))
+        let shaB = try #require(BinaryIdentity.sha256Hex(atPath: binB.path))
+        #expect(shaA != shaB)
+
+        // 1. Default production provider (Bundle.main in test runner has no valid sealed HodorBundledHelperSHA256) -> fails closed.
+        #expect(DaemonInstallationInspector.verifyInstalledHelperIdentity(atPath: binA.path, teamID: nil) == nil)
+        // 2. Main bundle signature invalid -> rejected even if digest matches.
+        #expect(DaemonInstallationInspector.verifyInstalledHelperIdentity(atPath: binA.path, teamID: nil, mainBundleSealedDigestProvider: { (false, shaA) }) == nil)
+        // 3. Main bundle sealed digest missing or malformed -> rejected.
+        #expect(DaemonInstallationInspector.verifyInstalledHelperIdentity(atPath: binA.path, teamID: nil, mainBundleSealedDigestProvider: { (true, nil) }) == nil)
+        #expect(DaemonInstallationInspector.verifyInstalledHelperIdentity(atPath: binA.path, teamID: nil, mainBundleSealedDigestProvider: { (true, "not-a-sha256") }) == nil)
+        // 4. Same identifier, different content (main bundle sealed shaA, installed binary is binB) -> rejected.
+        #expect(DaemonInstallationInspector.verifyInstalledHelperIdentity(atPath: binB.path, teamID: nil, mainBundleSealedDigestProvider: { (true, shaA) }) == nil)
+        // 5. Valid main bundle signature + matching sealed SHA-256 -> accepted.
+        #expect(DaemonInstallationInspector.verifyInstalledHelperIdentity(atPath: binA.path, teamID: nil, mainBundleSealedDigestProvider: { (true, shaA) }) == shaA)
+    }
 }

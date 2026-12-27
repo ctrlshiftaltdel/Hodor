@@ -44,22 +44,29 @@ public enum PrivilegedHelperOutcome: Sendable, Equatable {
 public enum PrivilegedHelperRunner {
     public static let defaultTimeoutSeconds: TimeInterval = 120.0
     private static let maxCapturedBytesPerStream = 256 * 1024
+    private static let postExitDrainGraceNanos: UInt64 = 100_000_000 // 100ms independent pipe-drain grace after child exit
 
     /// Static shell bootstrap executed as root: stages the helper into a root-only `0700` directory
-    /// under `/var/root`, verifies its SHA-256 against `$3`, and executes ONLY the root-owned staged copy.
-    /// Untrusted paths are passed solely as positional parameters (`$1`, `$2`, `$3`).
+    /// under `/var/root`, verifies its SHA-256 against `$3`, restores `umask 022`, and executes ONLY
+    /// the root-owned staged copy. Untrusted paths are passed solely as positional parameters (`$1`, `$2`, `$3`).
+    /// Hardened against `uchg`/xattr inheritance (`cp -X`, `chflags -R nouchg`) and signal leaks (P0-06, P1-08).
     private static let rootStageBootstrapShell = """
     umask 077
     stage_dir=$(/usr/bin/mktemp -d /var/root/hodor-stage.XXXXXX) || exit 71
-    trap '/bin/rm -rf -- "$stage_dir"' EXIT
+    cleanup() { /usr/bin/chflags -R nouchg -- "$stage_dir" 2>/dev/null || true; /bin/rm -rf -- "$stage_dir"; }
+    trap 'cleanup' EXIT
+    trap 'cleanup; exit 129' HUP
+    trap 'cleanup; exit 130' INT
+    trap 'cleanup; exit 143' TERM
     [ -f "$1" ] && [ ! -L "$1" ] || exit 72
-    /bin/cp -p -- "$1" "$stage_dir/helper" || exit 73
+    /bin/cp -X -- "$1" "$stage_dir/helper" || exit 73
     /usr/sbin/chown 0:0 "$stage_dir/helper" && /bin/chmod 0700 "$stage_dir/helper" || exit 74
     actual=$(/usr/bin/shasum -a 256 -- "$stage_dir/helper" | /usr/bin/awk '{print $1}') || exit 75
     if [ "$actual" != "$3" ]; then
         echo "Helper integrity verification failed" >&2
         exit 75
     fi
+    umask 022
     "$stage_dir/helper" "$2"
     """
 
@@ -92,7 +99,7 @@ public enum PrivilegedHelperRunner {
         set helperPath to item 2 of argv
         set subcommand to item 3 of argv
         set expectedHash to item 4 of argv
-        set bootstrapShell to "umask 077; stage_dir=$(/usr/bin/mktemp -d \\"$1/hodor-stage.XXXXXX\\") || exit 71; trap '/bin/rm -rf -- \\"$stage_dir\\"' EXIT; [ -f \\"$2\\" ] && [ ! -L \\"$2\\" ] || exit 72; /bin/cp -p -- \\"$2\\" \\"$stage_dir/helper\\" || exit 73; /bin/chmod 0700 \\"$stage_dir/helper\\" || exit 74; actual=$(/usr/bin/shasum -a 256 -- \\"$stage_dir/helper\\" | /usr/bin/awk '{print $1}') || exit 75; if [ \\"$actual\\" != \\"$4\\" ]; then echo 'Helper integrity verification failed' >&2; exit 75; fi; \\"$stage_dir/helper\\" \\"$3\\""
+        set bootstrapShell to "umask 077; stage_dir=$(/usr/bin/mktemp -d \\"$1/hodor-stage.XXXXXX\\") || exit 71; cleanup() { /usr/bin/chflags -R nouchg -- \\"$stage_dir\\" 2>/dev/null || true; /bin/rm -rf -- \\"$stage_dir\\"; }; trap 'cleanup' EXIT; trap 'cleanup; exit 129' HUP; trap 'cleanup; exit 130' INT; trap 'cleanup; exit 143' TERM; [ -f \\"$2\\" ] && [ ! -L \\"$2\\" ] || exit 72; /bin/cp -X -- \\"$2\\" \\"$stage_dir/helper\\" || exit 73; /bin/chmod 0700 \\"$stage_dir/helper\\" || exit 74; actual=$(/usr/bin/shasum -a 256 -- \\"$stage_dir/helper\\" | /usr/bin/awk '{print $1}') || exit 75; if [ \\"$actual\\" != \\"$4\\" ]; then echo 'Helper integrity verification failed' >&2; exit 75; fi; umask 022; \\"$stage_dir/helper\\" \\"$3\\""
         set cmd to "/bin/sh -eu -c " & (quoted form of bootstrapShell) & " _ " & (quoted form of stageBase) & " " & (quoted form of helperPath) & " " & (quoted form of subcommand) & " " & (quoted form of expectedHash)
         do shell script cmd
     end run
@@ -206,7 +213,7 @@ public enum PrivilegedHelperRunner {
     }
 
     /// Runs `/usr/bin/osascript` in its own POSIX process group (`POSIX_SPAWN_SETPGROUP`) with
-    /// concurrent stdout/stderr draining and monotonic timeout (`SIGTERM` -> 200ms -> `SIGKILL` to `-pgid`).
+    /// non-blocking `poll(2)` stdout/stderr draining and monotonic timeout (`SIGTERM` -> 200ms -> `SIGKILL` to `-pgid`).
     public static func runOsascript(
         script: String,
         arguments: [String],
@@ -221,8 +228,9 @@ public enum PrivilegedHelperRunner {
         )
     }
 
-    /// Low-level `posix_spawn` runner that places the child in its own process group (`pgid = pid`)
-    /// so timeout termination signals the entire process tree cleanly, and explicitly propagates
+    /// Low-level `posix_spawn` runner that places the child in its own process group (`pgid = pid`),
+    /// drains stdout/stderr with non-blocking `poll(2)` + `read(2)` (deterministically closing FDs on
+    /// completion or timeout without blocking global GCD threads, P0-02), and explicitly propagates
     /// `waitpid` errors instead of interpreting an uninitialized status as exit 0 (R2-P1-04).
     public static func runProcessInOwnGroup(
         executablePath: String,
@@ -244,11 +252,24 @@ public enum PrivilegedHelperRunner {
             return .failed(exitCode: -1, message: "Failed to create stderr pipe (errno=\(errno))")
         }
 
-        let devNull = open("/dev/null", O_RDONLY)
+        let devNull = open("/dev/null", O_RDONLY | O_CLOEXEC)
         guard devNull >= 0 else {
             _ = close(stdoutPipe[0]); _ = close(stdoutPipe[1])
             _ = close(stderrPipe[0]); _ = close(stderrPipe[1])
             return .failed(exitCode: -1, message: "Failed to open /dev/null (errno=\(errno))")
+        }
+
+        for readFD in [stdoutPipe[0], stderrPipe[0]] {
+            let fl = fcntl(readFD, F_GETFL)
+            guard fl >= 0,
+                  fcntl(readFD, F_SETFL, fl | O_NONBLOCK) == 0,
+                  fcntl(readFD, F_SETFD, FD_CLOEXEC) == 0 else {
+                let err = errno
+                _ = close(devNull)
+                _ = close(stdoutPipe[0]); _ = close(stdoutPipe[1])
+                _ = close(stderrPipe[0]); _ = close(stderrPipe[1])
+                return .failed(exitCode: -1, message: "Failed to configure non-blocking pipe (errno=\(err))")
+            }
         }
 
         var fileActions: posix_spawn_file_actions_t?
@@ -258,11 +279,9 @@ public enum PrivilegedHelperRunner {
         posix_spawn_file_actions_adddup2(&fileActions, devNull, STDIN_FILENO)
         posix_spawn_file_actions_adddup2(&fileActions, stdoutPipe[1], STDOUT_FILENO)
         posix_spawn_file_actions_adddup2(&fileActions, stderrPipe[1], STDERR_FILENO)
-        posix_spawn_file_actions_addclose(&fileActions, devNull)
-        posix_spawn_file_actions_addclose(&fileActions, stdoutPipe[0])
-        posix_spawn_file_actions_addclose(&fileActions, stdoutPipe[1])
-        posix_spawn_file_actions_addclose(&fileActions, stderrPipe[0])
-        posix_spawn_file_actions_addclose(&fileActions, stderrPipe[1])
+        for fd in [devNull, stdoutPipe[0], stdoutPipe[1], stderrPipe[0], stderrPipe[1]] where fd > STDERR_FILENO {
+            posix_spawn_file_actions_addclose(&fileActions, fd)
+        }
 
         var spawnAttr: posix_spawnattr_t?
         posix_spawnattr_init(&spawnAttr)
@@ -294,77 +313,178 @@ public enum PrivilegedHelperRunner {
             return .failed(exitCode: -1, message: "posix_spawn failed: \(String(cString: strerror(spawnRC)))")
         }
 
-        let stdoutReadFD = stdoutPipe[0]
-        let stderrReadFD = stderrPipe[0]
+        var stdoutFD = stdoutPipe[0]
+        var stderrFD = stderrPipe[0]
 
-        let drainGroup = DispatchGroup()
-        let stdoutCollector = StreamCollector(maxBytes: maxCapturedBytesPerStream, keepTail: false)
-        // Keep the trailing 256 KiB of stderr so authoritative final-line AppleScript error codes are never truncated.
-        let stderrCollector = StreamCollector(maxBytes: maxCapturedBytesPerStream, keepTail: true)
-
-        drainGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            stdoutCollector.drain(fd: stdoutReadFD)
-            drainGroup.leave()
+        defer {
+            if stdoutFD >= 0 { _ = close(stdoutFD); stdoutFD = -1 }
+            if stderrFD >= 0 { _ = close(stderrFD); stderrFD = -1 }
         }
 
-        drainGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            stderrCollector.drain(fd: stderrReadFD)
-            drainGroup.leave()
-        }
-
+        var stdoutData = Data()
+        var stderrData = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
         let spawnedPID = pid
-        let exitSemaphore = DispatchSemaphore(value: 0)
-        let statusBox = WaitStatusBox()
-        DispatchQueue.global(qos: .userInitiated).async {
-            var wstatus: Int32 = 0
-            var waitRC: pid_t = -1
-            var waitErrno: Int32 = 0
+        var reaped = false
+        var waitRC: pid_t = -1
+        var wstatus: Int32 = 0
+        var waitErrno: Int32 = 0
+
+        func drainAvailable(fd: inout Int32, into buffer: inout Data, keepTail: Bool) {
+            guard fd >= 0 else { return }
+            var reads = 0
+            while reads < 16 {
+                reads += 1
+                let n = read(fd, &chunk, chunk.count)
+                if n > 0 {
+                    if keepTail {
+                        buffer.append(chunk, count: n)
+                        if buffer.count > maxCapturedBytesPerStream {
+                            buffer.removeFirst(buffer.count - maxCapturedBytesPerStream)
+                        }
+                    } else {
+                        let remaining = maxCapturedBytesPerStream - buffer.count
+                        if remaining > 0 {
+                            buffer.append(chunk, count: min(n, remaining))
+                        }
+                    }
+                    continue
+                }
+                if n == 0 {
+                    _ = close(fd)
+                    fd = -1
+                    return
+                }
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { return }
+                _ = close(fd)
+                fd = -1
+                return
+            }
+        }
+
+        func pollOnce(timeoutMs: Int32) {
+            var fds: [pollfd] = []
+            if stdoutFD >= 0 {
+                fds.append(pollfd(fd: stdoutFD, events: Int16(POLLIN), revents: 0))
+            }
+            if stderrFD >= 0 {
+                fds.append(pollfd(fd: stderrFD, events: Int16(POLLIN), revents: 0))
+            }
+            guard !fds.isEmpty else {
+                if timeoutMs > 0 {
+                    usleep(useconds_t(min(timeoutMs, 10)) * 1_000)
+                }
+                return
+            }
+            let rc = fds.withUnsafeMutableBufferPointer { ptr in
+                poll(ptr.baseAddress, nfds_t(ptr.count), timeoutMs)
+            }
+            if rc > 0 {
+                for pfd in fds where pfd.revents != 0 {
+                    if pfd.fd == stdoutFD {
+                        drainAvailable(fd: &stdoutFD, into: &stdoutData, keepTail: false)
+                    } else if pfd.fd == stderrFD {
+                        drainAvailable(fd: &stderrFD, into: &stderrData, keepTail: true)
+                    }
+                }
+            }
+        }
+
+        func tryReapNonBlocking() {
+            guard !reaped else { return }
             while true {
-                let r = waitpid(spawnedPID, &wstatus, 0)
-                if r < 0 && errno == EINTR { continue }
+                let r = waitpid(spawnedPID, &wstatus, WNOHANG)
+                if r == spawnedPID {
+                    waitRC = r
+                    reaped = true
+                    return
+                }
+                if r == 0 {
+                    return
+                }
+                if errno == EINTR { continue }
                 waitRC = r
-                waitErrno = (r < 0) ? errno : 0
+                waitErrno = errno
+                reaped = true
+                return
+            }
+        }
+
+        let deadlineNanos = DispatchTime.now().uptimeNanoseconds &+ UInt64(timeoutSeconds * 1_000_000_000)
+
+        while !reaped {
+            tryReapNonBlocking()
+            if reaped { break }
+
+            let nowNanos = DispatchTime.now().uptimeNanoseconds
+            if nowNanos >= deadlineNanos {
                 break
             }
-            statusBox.set(waitRC: waitRC, status: wstatus, waitErrno: waitErrno)
-            exitSemaphore.signal()
+            let remainingMs = Int32(min(UInt64(10), max(UInt64(1), (deadlineNanos - nowNanos) / 1_000_000)))
+            pollOnce(timeoutMs: remainingMs)
         }
 
-        if exitSemaphore.wait(timeout: .now() + timeoutSeconds) == .timedOut {
-            // Signal the entire process group (-spawnedPID), not just the leader.
-            _ = kill(-spawnedPID, SIGTERM)
-            let termGrace = min(0.2, max(0.01, timeoutSeconds * 0.5))
-            if exitSemaphore.wait(timeout: .now() + termGrace) == .timedOut {
-                _ = kill(-spawnedPID, SIGKILL)
-                _ = exitSemaphore.wait(timeout: .now() + min(1.0, max(0.05, timeoutSeconds)))
-            }
-            // Wait briefly for any remaining process-group members to exit so locks/pipes close.
-            let pgWaitNanos = UInt64(min(1.0, max(0.05, timeoutSeconds)) * 1_000_000_000)
-            let pgDeadline = DispatchTime.now().uptimeNanoseconds &+ pgWaitNanos
-            while kill(-spawnedPID, 0) == 0 && DispatchTime.now().uptimeNanoseconds < pgDeadline {
-                _ = kill(-spawnedPID, SIGKILL)
-                usleep(10_000)
-            }
-            _ = drainGroup.wait(timeout: .now() + min(1.0, max(0.05, timeoutSeconds)))
+        if !reaped {
+            tryReapNonBlocking()
+        }
+
+        if !reaped {
+            let termGraceNanos = UInt64(min(0.2, max(0.01, timeoutSeconds * 0.5)) * 1_000_000_000)
+            let killGraceNanos = UInt64(min(1.0, max(0.05, timeoutSeconds)) * 1_000_000_000)
+            Self.terminateTimedOutProcessGroup(
+                pid: spawnedPID,
+                termGraceNanos: termGraceNanos,
+                killGraceNanos: killGraceNanos,
+                probeUnreaped: { targetPID in
+                    var siginfo = siginfo_t()
+                    let rc = waitid(P_PID, id_t(targetPID), &siginfo, WEXITED | WNOHANG | WNOWAIT)
+                    if rc == 0 {
+                        return siginfo.si_pid == targetPID ? .exitedUnreaped : .running
+                    }
+                    if errno == EINTR {
+                        return .eintr
+                    }
+                    return .lostOwnership
+                },
+                sendGroupSignal: { pgid, sig in
+                    _ = kill(pgid, sig)
+                },
+                tryReap: {
+                    tryReapNonBlocking()
+                    return reaped
+                },
+                scheduleBackgroundReap: {
+                    DispatchQueue.global(qos: .utility).async {
+                        var status: Int32 = 0
+                        while waitpid(spawnedPID, &status, 0) < 0 && errno == EINTR {}
+                    }
+                }
+            )
             return .timedOut
         }
 
-        _ = drainGroup.wait(timeout: .now() + .seconds(2))
+        // Independent short grace window to drain any remaining buffered output after child exit (P0-02).
+        let drainDeadline = DispatchTime.now().uptimeNanoseconds &+ postExitDrainGraceNanos
+        drainAvailable(fd: &stdoutFD, into: &stdoutData, keepTail: false)
+        drainAvailable(fd: &stderrFD, into: &stderrData, keepTail: true)
+        while stdoutFD >= 0 || stderrFD >= 0 {
+            let nowNanos = DispatchTime.now().uptimeNanoseconds
+            if nowNanos >= drainDeadline { break }
+            let remainingMs = Int32(min(UInt64(10), max(UInt64(1), (drainDeadline - nowNanos) / 1_000_000)))
+            pollOnce(timeoutMs: remainingMs)
+        }
 
-        let waitResult = statusBox.get()
-        let stdoutStr = stdoutCollector.stringValue().trimmingCharacters(in: .whitespacesAndNewlines)
-        let stderrStr = stderrCollector.stringValue().trimmingCharacters(in: .whitespacesAndNewlines)
+        let stdoutStr = String(decoding: stdoutData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let stderrStr = String(decoding: stderrData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard waitResult.waitRC == spawnedPID else {
-            let errDesc = waitResult.waitErrno != 0
-                ? "\(String(cString: strerror(waitResult.waitErrno))) (errno=\(waitResult.waitErrno))"
-                : "unexpected waitpid return \(waitResult.waitRC)"
+        guard waitRC == spawnedPID else {
+            let errDesc = waitErrno != 0
+                ? "\(String(cString: strerror(waitErrno))) (errno=\(waitErrno))"
+                : "unexpected waitpid return \(waitRC)"
             return .failed(exitCode: -1, message: "Failed to collect child exit status: \(errDesc)")
         }
 
-        let wstatus = waitResult.status
         let exitCode: Int32
         if (wstatus & 0x7f) == 0 {
             exitCode = (wstatus >> 8) & 0xff
@@ -384,71 +504,85 @@ public enum PrivilegedHelperRunner {
         let message = combined.isEmpty ? "Privileged command failed (exit \(exitCode))." : combined
         return .failed(exitCode: exitCode, message: message)
     }
-}
 
-private final class WaitStatusBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var waitRC: pid_t = -1
-    private var status: Int32 = 0
-    private var waitErrno: Int32 = 0
-
-    func set(waitRC: pid_t, status: Int32, waitErrno: Int32) {
-        lock.lock()
-        self.waitRC = waitRC
-        self.status = status
-        self.waitErrno = waitErrno
-        lock.unlock()
+    public enum ChildWaitProbeResult: Equatable, Sendable {
+        /// `waitid(..., WNOHANG | WNOWAIT)` returned 0 with `si_pid == 0`: child is still running (unreaped, PGID pinned).
+        case running
+        /// `waitid(..., WNOHANG | WNOWAIT)` returned 0 with `si_pid == pid`: child exited but is unreaped (zombie, PGID pinned).
+        case exitedUnreaped
+        /// `waitid` returned -1 with `errno == EINTR`: retry probe.
+        case eintr
+        /// `waitid` returned -1 with `ECHILD` or other error: child ownership/PGID pinning can no longer be verified.
+        case lostOwnership
     }
 
-    func get() -> (waitRC: pid_t, status: Int32, waitErrno: Int32) {
-        lock.lock()
-        let copy = (waitRC, status, waitErrno)
-        lock.unlock()
-        return copy
-    }
-}
-
-private final class StreamCollector: @unchecked Sendable {
-    private let maxBytes: Int
-    private let keepTail: Bool
-    private let lock = NSLock()
-    private var buffer = Data()
-
-    init(maxBytes: Int, keepTail: Bool = false) {
-        self.maxBytes = maxBytes
-        self.keepTail = keepTail
-    }
-
-    func drain(fd: Int32) {
-        var chunk = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let n = read(fd, &chunk, chunk.count)
-            if n < 0 {
-                if errno == EINTR { continue }
-                break
+    /// Terminates a timed-out child's process group (`-pid`) ONLY while `waitid(WEXITED | WNOHANG | WNOWAIT)`
+    /// confirms the leader is still unreaped (PGID pinned), preventing PID/PGID reuse mis-signaling (P0-02).
+    public static func terminateTimedOutProcessGroup(
+        pid: pid_t,
+        termGraceNanos: UInt64,
+        killGraceNanos: UInt64,
+        probeUnreaped: (pid_t) -> ChildWaitProbeResult,
+        sendGroupSignal: (pid_t, Int32) -> Void,
+        tryReap: () -> Bool,
+        scheduleBackgroundReap: () -> Void,
+        sleepMicros: (useconds_t) -> Void = { usleep($0) },
+        nowNanos: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+    ) {
+        func probeRetryingEINTR() -> ChildWaitProbeResult {
+            while true {
+                let res = probeUnreaped(pid)
+                if res == .eintr { continue }
+                return res
             }
-            if n == 0 { break }
-            lock.lock()
-            if keepTail {
-                buffer.append(chunk, count: n)
-                if buffer.count > maxBytes {
-                    buffer.removeFirst(buffer.count - maxBytes)
-                }
-            } else {
-                let remaining = maxBytes - buffer.count
-                if remaining > 0 {
-                    buffer.append(chunk, count: min(n, remaining))
-                }
-            }
-            lock.unlock()
         }
-        _ = close(fd)
-    }
 
-    func stringValue() -> String {
-        lock.lock()
-        let copy = buffer
-        lock.unlock()
-        return String(decoding: copy, as: UTF8.self)
+        let initialProbe = probeRetryingEINTR()
+        guard initialProbe != .lostOwnership else {
+            return
+        }
+
+        sendGroupSignal(-pid, SIGTERM)
+
+        var pgidPinned = true
+        if initialProbe == .running {
+            let termDeadline = nowNanos() &+ termGraceNanos
+            graceLoop: while nowNanos() < termDeadline {
+                switch probeRetryingEINTR() {
+                case .running:
+                    sleepMicros(2_000)
+                case .exitedUnreaped:
+                    // Leader exited (zombie, unreaped so PGID is still pinned); break to SIGKILL any descendants.
+                    break graceLoop
+                case .lostOwnership:
+                    pgidPinned = false
+                    break graceLoop
+                case .eintr:
+                    continue
+                }
+            }
+        }
+
+        // Re-verify child ownership immediately before escalating to process-group SIGKILL.
+        if pgidPinned {
+            let preKillProbe = probeRetryingEINTR()
+            if preKillProbe == .running || preKillProbe == .exitedUnreaped {
+                sendGroupSignal(-pid, SIGKILL)
+            } else {
+                pgidPinned = false
+            }
+        }
+
+        // ONLY after all process-group signaling is finished, reap the leader.
+        guard pgidPinned else { return }
+        var reaped = false
+        let killDeadline = nowNanos() &+ killGraceNanos
+        while !reaped && nowNanos() < killDeadline {
+            reaped = tryReap()
+            if !reaped { sleepMicros(2_000) }
+        }
+        if !reaped {
+            scheduleBackgroundReap()
+        }
     }
 }

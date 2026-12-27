@@ -29,6 +29,9 @@ public enum PmsetError: Error, LocalizedError, CustomStringConvertible, Sendable
 public protocol PmsetControlling: PowerControlling {}
 
 public final class PmsetClient: PmsetControlling {
+    private static let maxCapturedBytesPerStream = 256 * 1024
+    private static let postExitDrainGraceNanos: UInt64 = 80_000_000 // 80ms independent pipe-drain grace after child exit
+
     private let executablePath: String
     private let timeoutSeconds: TimeInterval
     private let readbackSeconds: TimeInterval
@@ -140,88 +143,238 @@ public final class PmsetClient: PmsetControlling {
         return foundValue
     }
 
+    /// Runs `pmset` using `posix_spawn` + non-blocking `poll(2)` + `read(2)` + synchronous `waitpid`,
+    /// eliminating GCD thread/FD leaks, Objective-C `NSException` crashes, and PID-reuse `SIGKILL` races (P0-02).
     @discardableResult
     private func run(_ args: [String], deadline: DispatchTime) throws -> String {
-        let start = DispatchTime.now()
-        guard start < deadline else {
+        let startNanos = DispatchTime.now().uptimeNanoseconds
+        let deadlineNanos = deadline.uptimeNanoseconds
+        guard startNanos < deadlineNanos else {
             throw PmsetError.timedOut(args: args, seconds: 0)
         }
-        let budgetSeconds = Double(deadline.uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000_000.0
+        let budgetSeconds = Double(deadlineNanos - startNanos) / 1_000_000_000.0
 
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = args
-
-        let stdoutPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-
-        let doneSemaphore = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in
-            doneSemaphore.signal()
+        var stdoutPipe: [Int32] = [-1, -1]
+        var stderrPipe: [Int32] = [-1, -1]
+        guard pipe(&stdoutPipe) == 0 else {
+            throw PmsetError.launchFailed("Failed to create stdout pipe (errno=\(errno))")
+        }
+        guard pipe(&stderrPipe) == 0 else {
+            _ = close(stdoutPipe[0]); _ = close(stdoutPipe[1])
+            throw PmsetError.launchFailed("Failed to create stderr pipe (errno=\(errno))")
         }
 
-        do {
-            try process.run()
-        } catch {
-            throw PmsetError.launchFailed(error.localizedDescription)
+        let devNull = open("/dev/null", O_RDONLY | O_CLOEXEC)
+        guard devNull >= 0 else {
+            _ = close(stdoutPipe[0]); _ = close(stdoutPipe[1])
+            _ = close(stderrPipe[0]); _ = close(stderrPipe[1])
+            throw PmsetError.launchFailed("Failed to open /dev/null (errno=\(errno))")
         }
 
-        let ioGroup = DispatchGroup()
-        let outBox = DataBox()
-        let errBox = DataBox()
-
-        ioGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            outBox.set(stdoutPipe.fileHandleForReading.readDataToEndOfFile())
-            ioGroup.leave()
+        for readFD in [stdoutPipe[0], stderrPipe[0]] {
+            let flags = fcntl(readFD, F_GETFL)
+            guard flags >= 0,
+                  fcntl(readFD, F_SETFL, flags | O_NONBLOCK) == 0,
+                  fcntl(readFD, F_SETFD, FD_CLOEXEC) == 0 else {
+                let err = errno
+                _ = close(devNull)
+                _ = close(stdoutPipe[0]); _ = close(stdoutPipe[1])
+                _ = close(stderrPipe[0]); _ = close(stderrPipe[1])
+                throw PmsetError.launchFailed("Failed to configure non-blocking pipe (errno=\(err))")
+            }
         }
 
-        ioGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            errBox.set(stderrPipe.fileHandleForReading.readDataToEndOfFile())
-            ioGroup.leave()
+        var fileActions: posix_spawn_file_actions_t?
+        posix_spawn_file_actions_init(&fileActions)
+        defer { posix_spawn_file_actions_destroy(&fileActions) }
+
+        posix_spawn_file_actions_adddup2(&fileActions, devNull, STDIN_FILENO)
+        posix_spawn_file_actions_adddup2(&fileActions, stdoutPipe[1], STDOUT_FILENO)
+        posix_spawn_file_actions_adddup2(&fileActions, stderrPipe[1], STDERR_FILENO)
+        for fd in [devNull, stdoutPipe[0], stdoutPipe[1], stderrPipe[0], stderrPipe[1]] where fd > STDERR_FILENO {
+            posix_spawn_file_actions_addclose(&fileActions, fd)
         }
 
-        // Single absolute monotonic deadline governs termination wait AND pipe drain without extra post-deadline waits (P1-R4-09).
-        let waitResult = doneSemaphore.wait(timeout: deadline)
-        if waitResult == .timedOut {
-            let pid = process.processIdentifier
-            process.terminate()
-            if pid > 0 {
-                kill(pid, SIGKILL)
+        var spawnAttr: posix_spawnattr_t?
+        posix_spawnattr_init(&spawnAttr)
+        defer { posix_spawnattr_destroy(&spawnAttr) }
+        posix_spawnattr_setflags(&spawnAttr, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT))
+
+        let argvStrings = [executablePath] + args
+        var cArgs: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
+        cArgs.append(nil)
+        defer {
+            for ptr in cArgs where ptr != nil {
+                free(ptr)
+            }
+        }
+
+        var pid: pid_t = 0
+        let spawnRC = posix_spawn(&pid, executablePath, &fileActions, &spawnAttr, &cArgs, environ)
+
+        _ = close(devNull)
+        _ = close(stdoutPipe[1])
+        _ = close(stderrPipe[1])
+
+        guard spawnRC == 0, pid > 0 else {
+            _ = close(stdoutPipe[0])
+            _ = close(stderrPipe[0])
+            throw PmsetError.launchFailed(String(cString: strerror(spawnRC)))
+        }
+
+        var stdoutFD = stdoutPipe[0]
+        var stderrFD = stderrPipe[0]
+
+        defer {
+            if stdoutFD >= 0 { _ = close(stdoutFD); stdoutFD = -1 }
+            if stderrFD >= 0 { _ = close(stderrFD); stderrFD = -1 }
+        }
+
+        var stdoutData = Data()
+        var stderrData = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        var reaped = false
+        var wstatus: Int32 = 0
+        var waitErrno: Int32 = 0
+
+        func drainAvailable(fd: inout Int32, into buffer: inout Data) {
+            guard fd >= 0 else { return }
+            var reads = 0
+            while reads < 16 {
+                reads += 1
+                let n = read(fd, &chunk, chunk.count)
+                if n > 0 {
+                    let remaining = Self.maxCapturedBytesPerStream - buffer.count
+                    if remaining > 0 {
+                        buffer.append(chunk, count: min(n, remaining))
+                    }
+                    continue
+                }
+                if n == 0 {
+                    _ = close(fd)
+                    fd = -1
+                    return
+                }
+                if errno == EINTR { continue }
+                if errno == EAGAIN || errno == EWOULDBLOCK { return }
+                _ = close(fd)
+                fd = -1
+                return
+            }
+        }
+
+        func pollOnce(timeoutMs: Int32) {
+            var fds: [pollfd] = []
+            if stdoutFD >= 0 {
+                fds.append(pollfd(fd: stdoutFD, events: Int16(POLLIN), revents: 0))
+            }
+            if stderrFD >= 0 {
+                fds.append(pollfd(fd: stderrFD, events: Int16(POLLIN), revents: 0))
+            }
+            guard !fds.isEmpty else {
+                if timeoutMs > 0 {
+                    usleep(useconds_t(min(timeoutMs, 10)) * 1_000)
+                }
+                return
+            }
+            let rc = fds.withUnsafeMutableBufferPointer { ptr in
+                poll(ptr.baseAddress, nfds_t(ptr.count), timeoutMs)
+            }
+            if rc > 0 {
+                for pfd in fds where pfd.revents != 0 {
+                    if pfd.fd == stdoutFD {
+                        drainAvailable(fd: &stdoutFD, into: &stdoutData)
+                    } else if pfd.fd == stderrFD {
+                        drainAvailable(fd: &stderrFD, into: &stderrData)
+                    }
+                }
+            }
+        }
+
+        func tryReapNonBlocking() {
+            guard !reaped else { return }
+            while true {
+                let r = waitpid(pid, &wstatus, WNOHANG)
+                if r == pid {
+                    reaped = true
+                    return
+                }
+                if r == 0 {
+                    return
+                }
+                if errno == EINTR { continue }
+                waitErrno = errno
+                reaped = true
+                return
+            }
+        }
+
+        while !reaped {
+            tryReapNonBlocking()
+            if reaped { break }
+
+            let nowNanos = DispatchTime.now().uptimeNanoseconds
+            if nowNanos >= deadlineNanos {
+                break
+            }
+            let remainingMs = Int32(min(UInt64(10), max(UInt64(1), (deadlineNanos - nowNanos) / 1_000_000)))
+            pollOnce(timeoutMs: remainingMs)
+        }
+
+        if !reaped {
+            // Re-check synchronously before signaling so we never signal a reaped/reused PID (P0-02).
+            tryReapNonBlocking()
+        }
+
+        if !reaped {
+            _ = kill(pid, SIGTERM)
+            let termDeadline = DispatchTime.now().uptimeNanoseconds &+ 50_000_000 // 50ms grace
+            while !reaped && DispatchTime.now().uptimeNanoseconds < termDeadline {
+                tryReapNonBlocking()
+                if !reaped { usleep(2_000) }
+            }
+            if !reaped {
+                _ = kill(pid, SIGKILL)
+                let killDeadline = DispatchTime.now().uptimeNanoseconds &+ 500_000_000
+                while !reaped && DispatchTime.now().uptimeNanoseconds < killDeadline {
+                    tryReapNonBlocking()
+                    if !reaped { usleep(2_000) }
+                }
+            }
+            if !reaped {
+                let orphanPID = pid
+                DispatchQueue.global(qos: .utility).async {
+                    var status: Int32 = 0
+                    while waitpid(orphanPID, &status, 0) < 0 && errno == EINTR {}
+                }
             }
             throw PmsetError.timedOut(args: args, seconds: budgetSeconds)
         }
 
-        guard ioGroup.wait(timeout: deadline) == .success else {
-            throw PmsetError.timedOut(args: args, seconds: budgetSeconds)
+        // Independent short grace window to drain any already-buffered output after normal child exit (P0-02).
+        let drainDeadline = DispatchTime.now().uptimeNanoseconds &+ Self.postExitDrainGraceNanos
+        drainAvailable(fd: &stdoutFD, into: &stdoutData)
+        drainAvailable(fd: &stderrFD, into: &stderrData)
+        while stdoutFD >= 0 || stderrFD >= 0 {
+            let nowNanos = DispatchTime.now().uptimeNanoseconds
+            if nowNanos >= drainDeadline { break }
+            let remainingMs = Int32(min(UInt64(10), max(UInt64(1), (drainDeadline - nowNanos) / 1_000_000)))
+            pollOnce(timeoutMs: remainingMs)
         }
-        let stdoutStr = String(data: outBox.get(), encoding: .utf8) ?? ""
-        let stderrStr = String(data: errBox.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
-        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-            throw PmsetError.nonZeroExit(args: args, code: process.terminationStatus, stderr: stderrStr)
+        guard waitErrno == 0 else {
+            throw PmsetError.launchFailed("waitpid failed: \(String(cString: strerror(waitErrno))) (errno=\(waitErrno))")
+        }
+
+        let stdoutStr = String(decoding: stdoutData, as: UTF8.self)
+        let stderrStr = String(decoding: stderrData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let exitedNormally = (wstatus & 0x7f) == 0
+        let exitCode: Int32 = exitedNormally ? ((wstatus >> 8) & 0xff) : (128 + (wstatus & 0x7f))
+        guard exitedNormally, exitCode == 0 else {
+            throw PmsetError.nonZeroExit(args: args, code: exitCode, stderr: stderrStr)
         }
 
         return stdoutStr
-    }
-}
-
-private final class DataBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var storage = Data()
-
-    func set(_ data: Data) {
-        lock.lock()
-        storage = data
-        lock.unlock()
-    }
-
-    func get() -> Data {
-        lock.lock()
-        defer { lock.unlock() }
-        return storage
     }
 }

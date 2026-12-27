@@ -27,20 +27,41 @@ public protocol XPCCommandHandling: AnyObject, Sendable {
 /// - When distributed with a stable Developer ID Team ID, `requiredCodeSigningRequirement` can be set
 ///   to enforce `NSXPCConnection.setCodeSigningRequirement(_:)` in addition to admin UID checks.
 public final class XPCServer: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
+    public static let defaultMaxConnections = 64
+
     private let listener: NSXPCListener
     private weak var handler: XPCCommandHandling?
     private let requiredCodeSigningRequirement: String?
+    private let maxConnections: Int
     private let lock = NSLock()
+    private var isStopped: Bool = false
     private var connections: [ObjectIdentifier: NSXPCConnection] = [:]
     private var observerIDs: Set<ObjectIdentifier> = []
 
     public init(
         machServiceName: String = HodorConstants.machServiceName,
         requiredCodeSigningRequirement: String? = nil,
+        maxConnections: Int = XPCServer.defaultMaxConnections,
         handler: XPCCommandHandling
     ) {
         self.listener = NSXPCListener(machServiceName: machServiceName)
         self.requiredCodeSigningRequirement = requiredCodeSigningRequirement
+        self.maxConnections = max(1, maxConnections)
+        self.handler = handler
+        super.init()
+        self.listener.delegate = self
+    }
+
+    /// Anonymous-listener initializer for unit testing connection limits and shutdown behavior (P1-10).
+    public init(
+        anonymousListener: NSXPCListener,
+        requiredCodeSigningRequirement: String? = nil,
+        maxConnections: Int = XPCServer.defaultMaxConnections,
+        handler: XPCCommandHandling
+    ) {
+        self.listener = anonymousListener
+        self.requiredCodeSigningRequirement = requiredCodeSigningRequirement
+        self.maxConnections = max(1, maxConnections)
         self.handler = handler
         super.init()
         self.listener.delegate = self
@@ -52,15 +73,32 @@ public final class XPCServer: NSObject, NSXPCListenerDelegate, @unchecked Sendab
     }
 
     public func stop() {
-        listener.invalidate()
         lock.lock()
+        isStopped = true
         let active = Array(connections.values)
         connections.removeAll()
         observerIDs.removeAll()
         lock.unlock()
+
+        listener.invalidate()
         for conn in active {
             conn.invalidate()
         }
+    }
+
+    /// True when at least one active XPC client has registered for status broadcasts (P2-01).
+    public var hasObservers: Bool {
+        lock.lock()
+        let result = !observerIDs.isEmpty
+        lock.unlock()
+        return result
+    }
+
+    public var activeConnectionCount: Int {
+        lock.lock()
+        let count = connections.count
+        lock.unlock()
+        return count
     }
 
     /// Broadcasts status updates ONLY to connections that explicitly called `registerObserver()` (P2-06).
@@ -79,20 +117,21 @@ public final class XPCServer: NSObject, NSXPCListenerDelegate, @unchecked Sendab
 
     fileprivate func markObserver(connectionID: ObjectIdentifier) {
         lock.lock()
-        if connections[connectionID] != nil {
+        if !isStopped, connections[connectionID] != nil {
             observerIDs.insert(connectionID)
         }
         lock.unlock()
     }
 
     public func listener(_ listener: NSXPCListener, shouldAcceptNewConnection newConnection: NSXPCConnection) -> Bool {
+        let connID = ObjectIdentifier(newConnection)
+
         if let req = requiredCodeSigningRequirement {
             newConnection.setCodeSigningRequirement(req)
         }
 
         let uid = newConnection.effectiveUserIdentifier
         let pid = newConnection.processIdentifier
-        let connID = ObjectIdentifier(newConnection)
 
         let bridge = XPCConnectionBridge(
             connectionID: connID,
@@ -106,19 +145,31 @@ public final class XPCServer: NSObject, NSXPCListenerDelegate, @unchecked Sendab
         newConnection.exportedObject = bridge
         newConnection.remoteObjectInterface = HodorXPCInterface.clientInterface()
 
-        lock.lock()
-        connections[connID] = newConnection
-        lock.unlock()
-
-        let cleanup: @Sendable () -> Void = { [weak self] in
+        newConnection.invalidationHandler = { [weak self] in
             guard let self else { return }
             self.lock.lock()
             self.connections.removeValue(forKey: connID)
             self.observerIDs.remove(connID)
             self.lock.unlock()
         }
-        newConnection.invalidationHandler = cleanup
-        newConnection.interruptionHandler = cleanup
+        // Explicitly invalidate interrupted connections so invalidationHandler performs unified cleanup (P1-10).
+        newConnection.interruptionHandler = { [weak newConnection] in
+            newConnection?.invalidate()
+        }
+
+        lock.lock()
+        guard !isStopped, connections.count < maxConnections else {
+            let stopped = isStopped
+            let count = connections.count
+            lock.unlock()
+            HodorLog.xpc.warning("Rejected XPC connection (stopped=\(stopped), active=\(count)/\(self.maxConnections))")
+            newConnection.invalidationHandler = nil
+            newConnection.interruptionHandler = nil
+            newConnection.invalidate()
+            return false
+        }
+        connections[connID] = newConnection
+        lock.unlock()
 
         newConnection.resume()
         HodorLog.xpc.debug("Accepted XPC connection pid=\(pid) uid=\(uid)")

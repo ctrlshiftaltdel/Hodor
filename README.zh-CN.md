@@ -31,7 +31,7 @@ Hodor 可以让你的 MacBook 在**不外接显示器**的情况下合盖保持�
 
 ## 快速安装（Release ZIP）
 
-1. 前往 [Releases](https://github.com/ctrlshiftaltdel/Hodor/releases) 下载 `Hodor-1.0.4-arm64.zip` 并解压——压缩包内仅包含纯净的 `Hodor.app`。
+1. 前往 [Releases](https://github.com/ctrlshiftaltdel/Hodor/releases) 下载 `Hodor-1.0.5-arm64.zip` 并解压——压缩包内仅包含纯净的 `Hodor.app`。
 2. 将 `Hodor.app` 拖入 `/Applications/`（必须移入应用程序目录，否则 macOS App Translocation 会将其隔离在临时路径并禁止安装守护进程）。
 3. **首次打开（ad-hoc 签名应用 Gatekeeper 放行）**：
    - **方式 A — 图形界面（macOS 14 Sonoma）**：右键点击 `/Applications/Hodor.app` → **打开** → 在弹窗中再次点击 **打开**。
@@ -47,8 +47,8 @@ Hodor 可以让你的 MacBook 在**不外接显示器**的情况下合盖保持�
 
 - **安装**：未安装守护进程时，在菜单栏弹窗中直接点击 **Install Daemon…**。
 - **升级**：下载新版并覆盖 `/Applications/Hodor.app` 后重新打开，弹窗顶部会自动显示 **Upgrade Daemon…** 横幅，点击即可无缝原地升级。
-- **修复**：若守护进程意外停止或安装不完整，可点击 **Repair & Start Daemon…**（或在 **Settings & Protection → Repair Daemon…** 中触发）。
-- **安全卸载**：展开 **Settings & Protection** 点击 **Uninstall Daemon…**。整个过程仅需一次管理员授权；取消授权不会修改任何系统状态。确认后将自动恢复并校验系统休眠策略、卸载 LaunchDaemon、清理支持文件并取消开机自启。
+- **修复**：若守护进程意外停止或安装不完整，可点击 **Repair & Start Daemon…**（或在 **Settings → Repair Daemon…** 中触发）。
+- **安全卸载**：展开 **Settings** 点击 **Uninstall Daemon…**。整个过程仅需一次管理员授权；取消授权不会修改任何系统状态。确认后将自动恢复并校验系统休眠策略、卸载 LaunchDaemon、清理支持文件并取消开机自启。
 
 ## 项目架构
 
@@ -87,7 +87,7 @@ swift test --disable-sandbox --cache-path .build/cache --config-path .build/conf
 ./Support/build-app.sh
 ```
 
-打包并校验纯净 Release ZIP（`dist/Hodor-1.0.4-arm64.zip`，仅含 `Hodor.app`，零 `.DS_Store` / `__MACOSX` 残留）：
+打包并校验纯净 Release ZIP（`dist/Hodor-1.0.5-arm64.zip`，仅含 `Hodor.app`，零 `.DS_Store` / `__MACOSX` 残留）：
 
 ```bash
 ./Support/release.sh

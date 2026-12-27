@@ -134,6 +134,9 @@ public struct PersistedState: Codable, Sendable, Equatable {
     /// Non-persisted runtime flag recording that `pmset sleepnow` already succeeded for the current emergency release,
     /// preventing duplicate sleep replays if final cleanup persistence fails (P1-R4-06).
     public var emergencySleepCompletedInProcess: Bool
+    /// Non-persisted runtime flag indicating primary state.json was renamed with `ownedByHodor == true`,
+    /// but full post-commit durability (parent dir fsync + backup) has not yet completed (P1-02).
+    public var ownershipSyncPending: Bool
     public var lastError: String?
     public var updatedAt: Date
 
@@ -153,6 +156,7 @@ public struct PersistedState: Codable, Sendable, Equatable {
         pendingIntentUncommitted: Bool = false,
         durableOwnershipEstablished: Bool = false,
         emergencySleepCompletedInProcess: Bool = false,
+        ownershipSyncPending: Bool = false,
         lastError: String? = nil,
         updatedAt: Date = Date()
     ) {
@@ -171,6 +175,7 @@ public struct PersistedState: Codable, Sendable, Equatable {
         self.pendingIntentUncommitted = pendingIntentUncommitted
         self.durableOwnershipEstablished = durableOwnershipEstablished
         self.emergencySleepCompletedInProcess = emergencySleepCompletedInProcess
+        self.ownershipSyncPending = ownershipSyncPending
         self.lastError = lastError
         self.updatedAt = updatedAt
     }
@@ -225,6 +230,7 @@ public struct PersistedState: Codable, Sendable, Equatable {
         self.pendingIntentUncommitted = false
         self.durableOwnershipEstablished = self.ownedByHodor
         self.emergencySleepCompletedInProcess = false
+        self.ownershipSyncPending = false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -463,6 +469,9 @@ public struct ReconcileInputs: Sendable, Equatable {
     public let sleepDisabledActual: Bool?
     public let currentBootID: String?
     public let maintenanceMode: Bool
+    /// True when `config` is a synthetic fallback (missing/corrupt/unreadable with no cached valid config),
+    /// so percentage-based recovery thresholds cannot be trusted to clear `lowBatteryLatched` (P0-R7-01).
+    public let configUnavailable: Bool
 
     public init(
         config: HodorConfig,
@@ -473,7 +482,8 @@ public struct ReconcileInputs: Sendable, Equatable {
         thermal: ThermalLevel = .nominal,
         sleepDisabledActual: Bool?,
         currentBootID: String?,
-        maintenanceMode: Bool = false
+        maintenanceMode: Bool = false,
+        configUnavailable: Bool = false
     ) {
         self.config = config
         self.lid = lid
@@ -484,6 +494,7 @@ public struct ReconcileInputs: Sendable, Equatable {
         self.sleepDisabledActual = sleepDisabledActual
         self.currentBootID = currentBootID
         self.maintenanceMode = maintenanceMode
+        self.configUnavailable = configUnavailable
     }
 }
 
@@ -498,10 +509,21 @@ public enum ReconcileAction: Sendable, Equatable {
 public struct ReconcileResult: Sendable, Equatable {
     public let nextState: PersistedState
     public let actions: [ReconcileAction]
+    /// True when restoration was triggered by a boot session mismatch from an older boot (P0-04).
+    public let isRebootRecovery: Bool
+    /// True when transient `SleepDisabled` readback was unavailable and automatic retry is required (P1-03).
+    public let readbackUnavailable: Bool
 
-    public init(nextState: PersistedState, actions: [ReconcileAction]) {
+    public init(
+        nextState: PersistedState,
+        actions: [ReconcileAction],
+        isRebootRecovery: Bool = false,
+        readbackUnavailable: Bool = false
+    ) {
         self.nextState = nextState
         self.actions = actions
+        self.isRebootRecovery = isRebootRecovery
+        self.readbackUnavailable = readbackUnavailable
     }
 }
 
